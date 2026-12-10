@@ -9,7 +9,7 @@ FEATURES
 - Active Shuffle/Loop buttons use a violet (#8A2BE2 by default). In Vencord settings, open RiffControls and use the color picker (native color wheel plus presets) to choose the Shuffle/Loop active color.
 - 250 ms polling on both sides, with stale state invalidation after 5 s; the panel returns automatically when communication resumes.
 - The panel stays visible while playback is paused (the old 5-minute auto-hide was removed).
-- Auto-updater: checks GitHub releases on startup and every 6 hours. If a newer version exists, a download icon appears; clicking it verifies the SHA256 checksum from SHA256SUMS.txt, runs the new installer silently, and verifies the install result (version, Vencord build, Riff plugin) before reporting success.
+- Auto-updater: checks GitHub releases on startup and every 6 hours. If a newer version exists, a download icon appears; clicking it verifies the SHA256 checksum from SHA256SUMS.txt, runs the new installer silently, verifies the install result (version, Vencord build, Riff plugin), and restarts Discord automatically. Riff may need a restart to load the updated plugin.
 - The bridge listens on 127.0.0.1 only. The shared token is in the public source, so it is not a secret; it blocks casual web requests, not local malware. Do not expose the bridge or port 52731 on the network.
 
 INSTALLATION
@@ -21,7 +21,7 @@ Requirements: Riff and a source Vencord installation (%APPDATA%\Vencord). The in
 
 USAGE
 - Loop: click the loop icon in the panel. It sits at the far right, next to Skip. Riff switches to repeat and the icon stays highlighted; if the state does not change within a few seconds, the panel shows an error instead of pretending it worked.
-- Update: click the download icon when shown. The downloaded installer runs silently and replaces the plugins; restart Discord and Riff.
+- Update: click the download icon when shown. The downloaded installer runs silently, verifies the install result, and restarts Discord automatically; Riff may need a restart to load the updated plugin.
 
 TROUBLESHOOTING
 - Panel missing: the panel now shows a "Waiting for Riff", "No track loaded" or "Lost connection" card with a refresh button instead of disappearing. Check that the Riff plugin is enabled (plugins.json in the Riff data directory) and the Vencord plugin is enabled in Vencord, that Riff is running, and that port 52731 is not occupied. If Riff was just updated, restart Riff so it loads the new plugin. The panel returns automatically when communication resumes.

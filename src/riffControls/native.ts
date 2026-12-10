@@ -27,6 +27,6 @@ export async function checkUpdateVersion(_: Electron.IpcMainInvokeEvent, current
     return checkUpdate(currentVersion);
 }
 
-export async function installUpdate(_: Electron.IpcMainInvokeEvent, downloadUrl: string, latestVersion: string) {
-    return runUpdate(downloadUrl, latestVersion);
+export async function installUpdate(_: Electron.IpcMainInvokeEvent, downloadUrl: string, latestVersion: string, autoRestartDiscord = false) {
+    return runUpdate(downloadUrl, latestVersion, { autoRestartDiscord });
 }

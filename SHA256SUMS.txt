@@ -1,1 +1,1 @@
-0c32159016dd18d0feeb65d4d60deb723a419ea92f7c378a025b3f5696406e3f  RiffDiscordControls-Setup-1.2.3.exe
+876a04fd9cfc88d699d741f810bfaa1ea663eb29c80b8802a013bae8106879b1  RiffDiscordControls-Setup-1.2.4.exe

@@ -1,7 +1,7 @@
 /**
  * @name Discord Controls
  * @author kebab1337420
- * @version 1.2.3
+ * @version 1.2.4
  * @description Lets the Vencord RiffControls plugin read Riff's playback state and control it from Discord.
  */
 const SERVICE = "riff-controls";

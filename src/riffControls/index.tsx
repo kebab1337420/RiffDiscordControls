@@ -16,8 +16,8 @@ const Native = VencordNative.pluginHelpers.RiffControls as PluginNative<typeof i
 
 const STATE_POLL_MS = 250;
 const STALE_AFTER_MS = 5000;
-const VERSION = "1.2.3";
-const BUILD_MARKER = "riff-controls-build-1.2.3";
+const VERSION = "1.2.4";
+const BUILD_MARKER = "riff-controls-build-1.2.4";
 const UPDATE_CHECK_MS = 6 * 60 * 60 * 1000;
 
 const DEFAULT_COLOR = "#8A2BE2";
@@ -200,7 +200,7 @@ function RiffPanelComponent() {
         setUpdateBusy(true);
         setUpdateMessage(null);
 
-        const request = Native?.installUpdate?.(update.downloadUrl, update.latestVersion ?? VERSION);
+        const request = Native?.installUpdate?.(update.downloadUrl, update.latestVersion ?? VERSION, true);
         request?.then((result) => {
             if (result?.ok) {
                 setUpdate((current) => current ? { ...current, hasUpdate: false } : current);

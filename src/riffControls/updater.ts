@@ -21,6 +21,40 @@ export interface UpdateInfo {
 
 const RESULT_PATH = join(process.env.LOCALAPPDATA || tmpdir(), "RiffDiscordControls", "install-result.json");
 
+interface InstallOptions {
+    autoRestartDiscord?: boolean;
+}
+
+type ElectronApp = {
+    relaunch: () => void;
+    exit: (code?: number) => void;
+};
+
+let electronApp: ElectronApp | null = null;
+try {
+    // @ts-ignore
+    electronApp = require("electron").app;
+} catch {
+    electronApp = null;
+}
+
+function scheduleDiscordRestart(delayMs = 2500): boolean {
+    if (!electronApp) return false;
+    try {
+        electronApp.relaunch();
+    } catch {
+        return false;
+    }
+    setTimeout(() => {
+        try {
+            electronApp?.exit(0);
+        } catch {
+            // The app may already be closed.
+        }
+    }, delayMs);
+    return true;
+}
+
 function readInstallResult(expectedVersion: string): { ok: boolean; message: string } {
     try {
         const result = JSON.parse(readFileSync(RESULT_PATH, "utf8"));
@@ -187,7 +221,11 @@ export async function checkUpdate(currentVersion: string): Promise<UpdateInfo> {
     }
 }
 
-export async function installUpdate(downloadUrl: string, latestVersion: string): Promise<{ ok: boolean; message: string }> {
+export async function installUpdate(
+    downloadUrl: string,
+    latestVersion: string,
+    options: InstallOptions = {}
+): Promise<{ ok: boolean; message: string }> {
     const target = join(tmpdir(), `RiffDiscordControls-Setup-${latestVersion}.exe`);
 
     try {
@@ -215,6 +253,13 @@ export async function installUpdate(downloadUrl: string, latestVersion: string):
             const verification = readInstallResult(latestVersion);
             if (!verification.ok) {
                 return { ok: false, message: `Installer exited 0 but ${verification.message}.` };
+            }
+            const autoRestart = options.autoRestartDiscord === true && scheduleDiscordRestart();
+            if (autoRestart) {
+                return {
+                    ok: true,
+                    message: `Update ${latestVersion} installed and verified. Discord will restart automatically; Riff may need a restart to load the updated plugin.`
+                };
             }
             return { ok: true, message: `Update ${latestVersion} installed and verified. Restart Discord and Riff to apply it.` };
         }
