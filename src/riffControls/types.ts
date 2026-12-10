@@ -21,10 +21,28 @@ export interface RiffState {
     volume: number;
     shuffle: boolean;
     loop: boolean;
+    debug?: Record<string, unknown>;
     updatedAt: number;
 }
 
-export type RiffCommandType = "playpause" | "play" | "pause" | "next" | "prev" | "seek" | "volume" | "shuffle" | "loop";
+export interface RiffQueueItem {
+    id?: string;
+    title?: string;
+    artist?: string;
+    album?: string;
+    thumbnail?: string;
+    url?: string;
+    platform?: string;
+    duration?: number;
+}
+
+export interface RiffQueueInfo {
+    items: RiffQueueItem[];
+    rows: string[];
+    index: number;
+}
+
+export type RiffCommandType = "playpause" | "play" | "pause" | "next" | "prev" | "seek" | "volume" | "shuffle" | "loop" | "queuePlay" | "queueReorder";
 
 export interface RiffUpdateInfo {
     currentVersion: string;

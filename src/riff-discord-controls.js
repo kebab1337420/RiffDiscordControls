@@ -1,7 +1,7 @@
 /**
  * @name Discord Controls
  * @author kebab1337420
- * @version 1.2.4
+ * @version 1.2.7
  * @description Lets the Vencord RiffControls plugin read Riff's playback state and control it from Discord.
  */
 const SERVICE = "riff-controls";
@@ -100,11 +100,214 @@ function snapshot() {
         duration,
         volume,
         shuffle,
-        loop
+        loop,
+        debug: readDebug()
     };
 }
 
-async function pushState() {
+function readDebug() {
+    const safe = (value) => {
+        try {
+            return value();
+        } catch {
+            return undefined;
+        }
+    };
+
+    const riff = (typeof Riff !== "undefined") ? Riff : {};
+    const queryAll = (selector) => typeof document?.querySelectorAll === "function"
+        ? Array.from(document.querySelectorAll(selector))
+        : [];
+
+    const queueArray = safe(() => {
+        if (Array.isArray(riff.queue)) return riff.queue;
+        const queue = riff.queue;
+        if (!queue || typeof queue !== "object") return undefined;
+        for (const key of ["items", "tracks", "list", "queue", "songs"]) {
+            if (Array.isArray(queue[key])) return queue[key];
+        }
+        for (const name of ["toArray", "getItems", "getAll", "getTracks"]) {
+            if (typeof queue[name] === "function") {
+                const value = queue[name]();
+                if (Array.isArray(value)) return value;
+            }
+        }
+        return undefined;
+    });
+
+    const sample = (value) => Array.isArray(value)
+        ? value.slice(0, 10).map((item) => item && typeof item === "object"
+            ? {
+                id: item.id ?? item.trackId ?? item.identifier,
+                title: item.title ?? item.name,
+                artist: item.artist ?? item.artistName,
+                album: item.album,
+                thumbnail: item.thumbnail ?? item.artwork ?? item.cover,
+                url: item.url ?? item.uri,
+                duration: item.duration
+            }
+            : item)
+        : value;
+
+    const queueObject = safe(() => riff.queue);
+    const queueKeys = safe(() => queueObject ? Object.getOwnPropertyNames(queueObject) : []) || [];
+    const queueProtoKeys = safe(() => queueObject ? Object.getOwnPropertyNames(Object.getPrototypeOf(queueObject)) : []) || [];
+    const queueProps = safe(() => queueKeys.slice(0, 80).map((key) => {
+        const value = queueObject[key];
+        return {
+            key,
+            type: typeof value,
+            isArray: Array.isArray(value),
+            length: Array.isArray(value) ? value.length : undefined,
+            name: typeof value === "function" ? value.name : undefined,
+            value: safe(() => {
+                if (Array.isArray(value)) return sample(value);
+                if (value && typeof value === "object") {
+                    if (value instanceof Date) return value.toISOString();
+                    const out = {};
+                    for (const prop of Object.getOwnPropertyNames(value).slice(0, 20)) {
+                        const nested = value[prop];
+                        if (nested === null || ["string", "number", "boolean"].includes(typeof nested)) out[prop] = nested;
+                        else if (Array.isArray(nested)) out[prop] = sample(nested);
+                    }
+                    return out;
+                }
+                return value;
+            })
+        };
+    })) || [];
+
+    const simpleValue = (value, depth = 0) => {
+        if (value === null || ["string", "number", "boolean"].includes(typeof value)) return value;
+        if (typeof value === "function") return { function: value.name || "anonymous" };
+        if (Array.isArray(value)) return value.slice(0, 20).map((item) => simpleValue(item, depth + 1));
+        if (depth > 2 || !(value instanceof Object)) return String(value);
+        const out = {};
+        for (const key of Object.getOwnPropertyNames(value).slice(0, 30)) {
+            const nested = value[key];
+            if (nested === null || ["string", "number", "boolean"].includes(typeof nested)) out[key] = nested;
+            else if (Array.isArray(nested)) out[key] = nested.slice(0, 20).map((item) => simpleValue(item, depth + 1));
+            else if (nested instanceof Object) out[key] = simpleValue(nested, depth + 1);
+        }
+        return out;
+    };
+
+    const normalizeQueueItem = (value, index) => {
+        if (!value || typeof value !== "object") return { index, value };
+        return {
+            index,
+            id: value.id ?? value.trackId ?? value.identifier ?? value.mediaId,
+            title: value.title ?? value.name,
+            artist: value.artist ?? value.artistName,
+            album: value.album,
+            thumbnail: value.thumbnail ?? value.artwork ?? value.cover,
+            url: value.url ?? value.uri,
+            duration: value.duration
+        };
+    };
+
+    const objectInfo = (value) => safe(() => {
+        if (!value || (typeof value !== "object" && typeof value !== "function")) return null;
+        const keys = Object.getOwnPropertyNames(value);
+        const proto = Object.getPrototypeOf(value);
+        const protoKeys = proto && proto !== Object.prototype ? Object.getOwnPropertyNames(proto) : [];
+        return {
+            type: typeof value,
+            ctor: value.constructor && value.constructor.name,
+            keys: keys.slice(0, 120),
+            protoKeys: protoKeys.slice(0, 120),
+            props: keys.slice(0, 60).map((key) => {
+                const prop = value[key];
+                return {
+                    key,
+                    type: typeof prop,
+                    name: typeof prop === "function" ? prop.name : undefined,
+                    isArray: Array.isArray(prop),
+                    length: Array.isArray(prop) ? prop.length : undefined
+                };
+            })
+        };
+    });
+
+    const queueIndex = safe(() => queueObject && typeof queueObject.getIndex === "function" ? queueObject.getIndex() : undefined);
+    const queueContext = safe(() => queueObject && typeof queueObject.getContext === "function" ? simpleValue(queueObject.getContext()) : undefined);
+    const queueItems = safe(() => {
+        if (!queueObject || typeof queueObject.get !== "function") return [];
+        const items = [];
+        for (let i = 0; i < 500; i++) {
+            const item = safe(() => queueObject.get(i));
+            if (!item) break;
+            const normalized = normalizeQueueItem(item, i);
+            if (!normalized.title && !normalized.id) break;
+            items.push(normalized);
+            if (items.length >= 500) break;
+        }
+        return items;
+    }) || [];
+    const queueRows = safe(() => queryAll("button,[role='button']")
+        .filter((element) => /sh-remove|remove from queue/i.test(`${element.className} ${element.getAttribute?.("aria-label") || ""}`))
+        .map((button) => {
+            const row = button.closest("div, li, [role='row']");
+            if (!row) return null;
+            const text = (row.innerText || row.textContent || "").trim().replace(/\s+/g, " ");
+            return text || null;
+        })
+        .filter(Boolean)) || [];
+    const queueRaw = safe(() => {
+        if (!queueObject || typeof queueObject.get !== "function") return [];
+        return [0, 1].map((index) => simpleValue(queueObject.get(index)));
+    }) || [];
+
+    const audio = safe(() => {
+        const current = typeof Riff.audio === "function" ? Riff.audio() : null;
+        if (!current) return null;
+        return {
+            keys: Object.getOwnPropertyNames(current),
+            duration: current.duration,
+            currentTime: current.currentTime,
+            volume: current.volume,
+            paused: current.paused
+        };
+    });
+
+    return {
+        riffKeys: safe(() => Object.getOwnPropertyNames(riff)) || [],
+        filteredKeys: safe(() => Object.getOwnPropertyNames(riff).filter((key) => /queue|playlist|upnext|up next|track|play|next|prev|seek|volume|shuffle|repeat|audio|list/i.test(key))) || [],
+        queueType: typeof riff.queue,
+        queueCtor: safe(() => riff.queue && riff.queue.constructor ? riff.queue.constructor.name : undefined),
+        queueKeys,
+        queueProtoKeys,
+        queueProps,
+        queueSample: sample(queueArray),
+        queueIndex,
+        queueContext,
+        queueItems,
+        queueRows,
+        queueRaw,
+        apiInfo: objectInfo(riff.api),
+        libraryInfo: objectInfo(riff.library),
+        queryInfo: objectInfo(riff.query),
+        domQueue: safe(() => queryAll('[id*="queue" i], [class*="queue" i], [aria-label*="queue" i], [data-testid*="queue" i], [id*="upnext" i], [class*="upnext" i], [aria-label*="up next" i], [id*="playlist" i], [class*="playlist" i]')
+            .slice(0, 20)
+            .map((element) => ({
+                tag: element.tagName,
+                id: element.id,
+                className: element.className,
+                aria: element.getAttribute?.("aria-label"),
+                text: (element.textContent || "").slice(0, 200)
+            }))) || [],
+        buttons: safe(() => queryAll("button,[role='button']")
+            .slice(0, 200)
+            .map((element) => ({
+                id: element.id,
+                label: element.getAttribute?.("aria-label") || (element.textContent || "").trim().slice(0, 80),
+                className: element.className
+            }))) || [],
+        audio
+    };
+}
+
+    async function pushState() {
     if (!port) return;
     const data = await requestJson(
         `http://127.0.0.1:${port}/riff/state`,
@@ -229,11 +432,54 @@ function clickRepeatButton() {
     return true;
 }
 
+function ensureQueuePage() {
+    return new Promise(resolve => {
+        const nav = document.getElementById("nav-queue");
+        if (nav) nav.click();
+        setTimeout(resolve, 500);
+    });
+}
+
+function findQueueRowByIndex(index) {
+    if (!Number.isFinite(index) || index < 0) return null;
+    const buttons = Array.from(document.querySelectorAll("button,[role='button']"))
+        .filter((element) => /sh-remove|remove from queue/i.test(`${element.className} ${element.getAttribute?.("aria-label") || ""}`));
+    const rows = buttons
+        .map((button) => button.closest("div, li, [role='row']"))
+        .filter(Boolean);
+    return rows[index] || null;
+}
+
 async function applyCommand(command) {
     if (!command || typeof command.type !== "string") return;
 
     try {
         switch (command.type) {
+            case "queuePlay": {
+                const index = Number(command.value);
+                await ensureQueuePage();
+                const row = findQueueRowByIndex(index);
+                if (row) row.click();
+                await delay(800);
+                break;
+            }
+            case "queueReorder": {
+                const [from, to] = String(command.value || "").split(":").map(Number);
+                if (Number.isFinite(from) && Number.isFinite(to) && from !== to) {
+                    await ensureQueuePage();
+                    const source = findQueueRowByIndex(from);
+                    const target = findQueueRowByIndex(to);
+                    if (source && target) {
+                        const data = new DataTransfer();
+                        source.dispatchEvent(new DragEvent("dragstart", { dataTransfer: data, bubbles: true, cancelable: true }));
+                        target.dispatchEvent(new DragEvent("dragover", { dataTransfer: data, bubbles: true, cancelable: true }));
+                        target.dispatchEvent(new DragEvent("drop", { dataTransfer: data, bubbles: true, cancelable: true }));
+                        source.dispatchEvent(new DragEvent("dragend", { dataTransfer: data, bubbles: true, cancelable: true }));
+                        await delay(800);
+                    }
+                }
+                break;
+            }
             case "playpause":
                 click("btn-play-pause");
                 break;

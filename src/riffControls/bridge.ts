@@ -14,7 +14,7 @@ export const AUTH_TOKEN = "riff-controls-5f3c9a7e2d8b41a69c0e4f7d2b8a1c3e";
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_PENDING_COMMANDS = 25;
 const MAX_DURATION = 24 * 60 * 60;
-const COMMAND_TYPES = new Set<RiffCommandType>(["playpause", "play", "pause", "next", "prev", "seek", "volume", "shuffle", "loop"]);
+const COMMAND_TYPES = new Set<RiffCommandType>(["playpause", "play", "pause", "next", "prev", "seek", "volume", "shuffle", "loop", "queuePlay", "queueReorder"]);
 
 const EMPTY_STATE: RiffState = {
     track: null,
@@ -70,6 +70,7 @@ function sanitizeState(input: unknown): RiffState {
         volume: toNumber(state.volume, 1),
         shuffle: !!state.shuffle,
         loop: !!state.loop,
+        debug: state.debug && typeof state.debug === "object" ? (state.debug as Record<string, unknown>) : undefined,
         updatedAt: Date.now()
     };
 }
