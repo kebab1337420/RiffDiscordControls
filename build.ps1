@@ -17,6 +17,41 @@ if (-not (Test-Path -LiteralPath $makensis)) {
     throw "makensis.exe not found: $makensis"
 }
 
+$versionFile = Join-Path $root 'version.txt'
+if (-not (Test-Path -LiteralPath $versionFile)) {
+    throw "version.txt not found"
+}
+$version = (Get-Content -LiteralPath $versionFile -Raw).Trim()
+if (-not $version) {
+    throw "version.txt is empty"
+}
+
+function Assert-Version([string]$File, [string]$Needle) {
+    $path = Join-Path $root $File
+    if (-not (Test-Path -LiteralPath $path)) {
+        throw "Version check: missing $File"
+    }
+    $text = Get-Content -LiteralPath $path -Raw
+    if ($text -notlike "*$Needle*") {
+        throw "Version mismatch in $File`: expected '$Needle'"
+    }
+}
+
+Assert-Version 'installer.nsi' ('!define APP_VERSION "' + $version + '"')
+Assert-Version 'installer.nsi' ('VIProductVersion "' + $version + '.0"')
+Assert-Version 'installer.nsi' ('riff-controls-build-' + $version)
+Assert-Version 'src\riffControls\index.tsx' ('const VERSION = "' + $version + '"')
+Assert-Version 'src\riffControls\index.tsx' ('riff-controls-build-' + $version)
+Assert-Version 'src\riff-discord-controls.js' ('* @version ' + $version)
+
+$testRunner = Join-Path $root 'tests\run-tests.ps1'
+if (Test-Path -LiteralPath $testRunner) {
+    & $testRunner
+    if ($LASTEXITCODE -ne 0) {
+        throw "Tests failed"
+    }
+}
+
 if (Test-Path -LiteralPath $payload) {
     Remove-Item -LiteralPath $payload -Recurse -Force
 }
@@ -37,7 +72,7 @@ try {
     Pop-Location
 }
 
-$exe = Join-Path $dist 'RiffDiscordControls-Setup-1.2.1.exe'
+$exe = Join-Path $dist "RiffDiscordControls-Setup-$version.exe"
 if (-not (Test-Path -LiteralPath $exe)) {
     throw "Installer not generated: $exe"
 }

@@ -1,7 +1,7 @@
 /**
  * @name Discord Controls
  * @author kebab1337420
- * @version 1.2.1
+ * @version 1.2.3
  * @description Lets the Vencord RiffControls plugin read Riff's playback state and control it from Discord.
  */
 const SERVICE = "riff-controls";
@@ -88,9 +88,7 @@ function snapshot() {
 
     let loop = false;
     try {
-        const repeatButton = document.getElementById("btn-repeat");
-        loop = !!(repeatButton && repeatButton.classList.contains("active"))
-            || (typeof localStorage !== "undefined" && localStorage.getItem("riff_repeat") === "1");
+        loop = readLoopState();
     } catch (error) {
         loop = false;
     }
@@ -125,7 +123,113 @@ function click(id) {
     if (element) element.click();
 }
 
-function applyCommand(command) {
+const LOOP_SETTLE_MS = 600;
+
+function delay(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function readLoopApi() {
+    const candidates = [
+        () => typeof Riff !== "undefined" && typeof Riff.isLoop === "function" ? Riff.isLoop() : undefined,
+        () => typeof Riff !== "undefined" && typeof Riff.isRepeating === "function" ? Riff.isRepeating() : undefined,
+        () => typeof Riff !== "undefined" && typeof Riff.getLoop === "function" ? Riff.getLoop() : undefined,
+        () => typeof Riff !== "undefined" && typeof Riff.getRepeat === "function" ? Riff.getRepeat() : undefined,
+        () => typeof Riff !== "undefined" && typeof Riff.loop === "boolean" ? Riff.loop : undefined,
+        () => typeof Riff !== "undefined" && typeof Riff.repeat === "boolean" ? Riff.repeat : undefined
+    ];
+
+    for (const candidate of candidates) {
+        try {
+            const value = candidate();
+            if (typeof value === "boolean") return value;
+        } catch (error) {
+            // Try the next signal.
+        }
+    }
+
+    return null;
+}
+
+function readLoopStorage() {
+    if (typeof localStorage === "undefined") return null;
+
+    const keys = [
+        "riff_repeat",
+        "riff-repeat",
+        "riffRepeat",
+        "riff_loop",
+        "riff-loop",
+        "riffLoop",
+        "loop",
+        "repeat",
+        "repeat_mode",
+        "riff_repeat_mode"
+    ];
+
+    for (const key of keys) {
+        try {
+            const raw = localStorage.getItem(key);
+            if (raw == null) continue;
+            const value = raw.trim().toLowerCase();
+            if (value === "1" || value === "true" || value === "on" || value === "all" || value === "queue") return true;
+            if (value === "0" || value === "false" || value === "off" || value === "none") return false;
+        } catch (error) {
+            // Ignore unreadable storage entries.
+        }
+    }
+
+    return null;
+}
+
+function repeatButton() {
+    return document.getElementById("btn-repeat")
+        || document.querySelector('[data-testid="repeat"]')
+        || document.querySelector('button[aria-label*="repeat" i]')
+        || document.querySelector('[role="button"][aria-label*="repeat" i]')
+        || document.querySelector('button[aria-label*="loop" i]')
+        || document.querySelector('[role="button"][aria-label*="loop" i]');
+}
+
+function readLoopState() {
+    const button = repeatButton();
+
+    if (button) {
+        const active = button.classList?.contains("active")
+            || button.classList?.contains("selected")
+            || button.classList?.contains("on")
+            || button.getAttribute("aria-pressed") === "true"
+            || button.getAttribute("data-active") === "true";
+
+        if (active) return true;
+
+        const explicitlyOff = button.getAttribute("aria-pressed") === "false"
+            || button.classList?.contains("inactive")
+            || button.classList?.contains("off");
+
+        if (explicitlyOff) {
+            const api = readLoopApi();
+            if (api !== null) return api;
+            const storage = readLoopStorage();
+            return storage === null ? false : storage;
+        }
+    }
+
+    const api = readLoopApi();
+    if (api !== null) return api;
+
+    const storage = readLoopStorage();
+    return storage === null ? false : storage;
+}
+
+function clickRepeatButton() {
+    const button = repeatButton();
+    if (!button) return false;
+    button.click();
+    return true;
+}
+
+async function applyCommand(command) {
     if (!command || typeof command.type !== "string") return;
 
     try {
@@ -165,10 +269,37 @@ function applyCommand(command) {
             case "shuffle":
                 click("btn-shuffle");
                 break;
-            case "loop":
-                if (typeof window.toggleRepeat === "function") window.toggleRepeat();
-                else click("btn-repeat");
+            case "loop": {
+                const before = readLoopState();
+                const clicked = clickRepeatButton();
+                await delay(LOOP_SETTLE_MS);
+                let after = readLoopState();
+
+                if (after === before) {
+                    const apis = [
+                        () => { if (typeof window.toggleRepeat === "function") window.toggleRepeat(); },
+                        () => { if (typeof Riff !== "undefined" && typeof Riff.toggleRepeat === "function") Riff.toggleRepeat(); },
+                        () => { if (typeof Riff !== "undefined" && typeof Riff.toggleLoop === "function") Riff.toggleLoop(); },
+                        () => { if (typeof Riff !== "undefined" && typeof Riff.toggleRepeatMode === "function") Riff.toggleRepeatMode(); }
+                    ];
+
+                    for (const api of apis) {
+                        try {
+                            api();
+                        } catch (error) {
+                            // Try the next API.
+                        }
+                        await delay(250);
+                        after = readLoopState();
+                        if (after !== before) break;
+                    }
+                }
+
+                if (after === before) {
+                    console.warn("[riff-discord-controls] Loop command did not change the repeat state.");
+                }
                 break;
+            }
         }
     } catch (error) {
         console.warn("[riff-discord-controls]", error);
@@ -183,7 +314,9 @@ async function pullCommands() {
         return;
     }
     if (Array.isArray(data.commands) && data.commands.length) {
-        data.commands.forEach(applyCommand);
+        for (const command of data.commands) {
+            await applyCommand(command);
+        }
         await pushState();
     }
 }

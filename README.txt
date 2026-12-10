@@ -5,36 +5,41 @@ A playback panel for Riff inside Discord, using a Vencord plugin. Control playba
 FEATURES
 - Compact panel above the account panel (like SpotifyControls): cover, title, artist, album, elapsed/total time, progress bar.
 - Play/pause, previous, next, volume, shuffle.
-- Loop: toggles Riff repeat. The button is highlighted when loop is active and stays in sync.
-- Active Shuffle/Loop buttons use a violet (#8A2BE2 by default). In Vencord settings, open RiffControls and change "Shuffle active color" or "Loop active color" (hex, for example #8A2BE2).
+- Loop: toggles Riff repeat. The button is highlighted when loop is active and stays in sync. The panel waits for the repeat state to change and shows an error if it does not; the Riff plugin tries the repeat button, then supported APIs, and detects loop via the button, ARIA state, Riff APIs, and storage keys.
+- Active Shuffle/Loop buttons use a violet (#8A2BE2 by default). In Vencord settings, open RiffControls and use the color picker (native color wheel plus presets) to choose the Shuffle/Loop active color.
 - 250 ms polling on both sides, with stale state invalidation after 5 s; the panel returns automatically when communication resumes.
 - The panel stays visible while playback is paused (the old 5-minute auto-hide was removed).
-- Auto-updater: checks GitHub releases on startup and every 6 hours. If a newer version exists, a download icon appears; clicking it silently installs the new installer and asks you to restart Discord and Riff.
-- The bridge listens on 127.0.0.1 only and requires a shared token; do not expose it on the network.
+- Auto-updater: checks GitHub releases on startup and every 6 hours. If a newer version exists, a download icon appears; clicking it verifies the SHA256 checksum from SHA256SUMS.txt, runs the new installer silently, and verifies the install result (version, Vencord build, Riff plugin) before reporting success.
+- The bridge listens on 127.0.0.1 only. The shared token is in the public source, so it is not a secret; it blocks casual web requests, not local malware. Do not expose the bridge or port 52731 on the network.
 
 INSTALLATION
 1. Download the latest RiffDiscordControls-Setup-x.y.z.exe from Releases.
-2. Run it. The installer detects the Riff data directory (from %LOCALAPPDATA%\Riff\config.json), installs the Riff plugin, enables it in plugins.json, copies the Vencord plugin to %APPDATA%\Vencord\src\userplugins\riffControls and rebuilds Vencord.
+2. Run it. The installer detects the Riff data directory, installs/enables the Riff plugin, copies the Vencord plugin to %APPDATA%\Vencord\src\userplugins\riffControls, rebuilds Vencord, enables RiffControls in Vencord settings, and writes an install result to %LOCALAPPDATA%\RiffDiscordControls\install-result.json.
 3. Restart Riff, then Discord.
 
 Requirements: Riff and a source Vencord installation (%APPDATA%\Vencord). The installer needs Node.js/pnpm and Vencord dependencies for its integrated build; if Vencord is not installed, the Discord panel will not be installed.
 
 USAGE
-- Loop: click the loop icon in the panel. It sits at the far right, next to Skip. Riff switches to repeat and the icon stays highlighted.
+- Loop: click the loop icon in the panel. It sits at the far right, next to Skip. Riff switches to repeat and the icon stays highlighted; if the state does not change within a few seconds, the panel shows an error instead of pretending it worked.
 - Update: click the download icon when shown. The downloaded installer runs silently and replaces the plugins; restart Discord and Riff.
 
 TROUBLESHOOTING
-- Panel missing: check that the Riff plugin is enabled (plugins.json in the Riff data directory) and the Vencord plugin is enabled in Vencord, that Riff is running, and that port 52731 is not occupied. The panel returns automatically when communication resumes.
+- Panel missing: the panel now shows a "Waiting for Riff", "No track loaded" or "Lost connection" card with a refresh button instead of disappearing. Check that the Riff plugin is enabled (plugins.json in the Riff data directory) and the Vencord plugin is enabled in Vencord, that Riff is running, and that port 52731 is not occupied. If Riff was just updated, restart Riff so it loads the new plugin. The panel returns automatically when communication resumes.
 - Update not detected: check connectivity and that releases exist. The GitHub API is limited to 60 requests per hour per IP without a token.
 - The panel stays visible while playback is paused.
-- The bridge listens on 127.0.0.1 only and uses a shared token. Do not expose it on the network.
+- The bridge listens on 127.0.0.1 only and uses a shared token. That token is public in the source and is not a secret; it is a light CSRF guard, not authentication against local malware. Do not expose the bridge or port 52731.
+
+SECURITY AND LIMITS
+- The updater verifies the installer SHA256 from SHA256SUMS.txt and the post-install result (version, Vencord build, Riff plugin). This detects corruption/truncated downloads and silent partial installs, but it is not Authenticode code signing; a compromised GitHub account could still replace both the installer and checksum.
+- The Vencord panel is injected by patching the SpotifyControls/AccountPanel module. If Discord changes that module and the patch no longer matches, the panel may not mount. The installer/updater enable the plugin and write an install result, but they cannot detect a failed runtime patch; keep Vencord/Discord updated and report build errors.
+- Uninstall rebuilds Vencord; if that rebuild fails, the old panel may remain until the next successful build. Check the Vencord build log.
 
 BUILD
 - src/riffControls/: Vencord plugin (React + native main process, including the updater).
 - src/riff-discord-controls.js: Riff plugin (HTTP polling against the Vencord bridge).
 - scripts/build-vencord.ps1: builds Vencord with the plugin.
 - build.ps1: builds the NSIS installer (dist/RiffDiscordControls-Setup-x.y.z.exe).
-- Bump the version on each release: installer.nsi (APP_VERSION), build.ps1 (exe name), src/riffControls/index.tsx (VERSION), src/riff-discord-controls.js (@version).
+- Bump version.txt; build.ps1 verifies installer.nsi, index.tsx, the build marker, and the Riff @version, runs the loop tests, then builds the installer.
 
 Build:
 

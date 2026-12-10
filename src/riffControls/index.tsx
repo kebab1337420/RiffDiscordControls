@@ -6,7 +6,7 @@
 import ErrorBoundary from "@components/ErrorBoundary";
 import { definePluginSettings } from "@api/Settings";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
-import { useEffect, useState } from "@webpack/common";
+import { useEffect, useRef, useState } from "@webpack/common";
 import type { ComponentType, CSSProperties } from "react";
 
 import type { RiffCommandType, RiffState, RiffUpdateInfo } from "./types";
@@ -16,23 +16,92 @@ const Native = VencordNative.pluginHelpers.RiffControls as PluginNative<typeof i
 
 const STATE_POLL_MS = 250;
 const STALE_AFTER_MS = 5000;
-const VERSION = "1.2.1";
+const VERSION = "1.2.3";
+const BUILD_MARKER = "riff-controls-build-1.2.3";
 const UPDATE_CHECK_MS = 6 * 60 * 60 * 1000;
+
+const DEFAULT_COLOR = "#8A2BE2";
+const PRESET_COLORS = ["#8A2BE2", "#E74C3C", "#2ECC71", "#3498DB", "#F39C12", "#E91E63", "#00BCD4", "#FFFFFF"];
+
+function toSixDigit(hex: string): string {
+    const value = hex.replace("#", "");
+    const full = value.length === 3 ? value.split("").map(char => char + char).join("") : value;
+    return `#${full.toUpperCase()}`;
+}
+
+function ColorPicker({ settingKey, label, description, setValue }: {
+    settingKey: "shuffleColor" | "loopColor";
+    label: string;
+    description: string;
+    setValue: (value: string) => void;
+}) {
+    const values = buttonSettings.use([settingKey]);
+    const value = normalizeColor(values[settingKey], DEFAULT_COLOR);
+
+    return (
+        <div className="vc-riff-color-setting">
+            <div className="vc-riff-color-setting-head">
+                <span className="vc-riff-color-label">{label}</span>
+                <code className="vc-riff-color-hex">{value.toUpperCase()}</code>
+            </div>
+            <div className="vc-riff-color-setting-body">
+                <input
+                    className="vc-riff-color-input"
+                    type="color"
+                    value={toSixDigit(value)}
+                    aria-label={`${label} picker`}
+                    onChange={event => setValue(event.currentTarget.value)}
+                />
+                <div className="vc-riff-color-presets" role="group" aria-label={`${label} presets`}>
+                    {PRESET_COLORS.map(color => (
+                        <button
+                            key={color}
+                            type="button"
+                            className={`vc-riff-color-swatch${value.toLowerCase() === color.toLowerCase() ? " selected" : ""}`}
+                            style={{ backgroundColor: color }}
+                            aria-label={`Use ${color}`}
+                            title={color}
+                            onClick={() => setValue(color)}
+                        />
+                    ))}
+                    <button
+                        type="button"
+                        className="vc-riff-color-reset"
+                        onClick={() => setValue(DEFAULT_COLOR)}
+                    >
+                        Reset
+                    </button>
+                </div>
+            </div>
+            <div className="vc-riff-color-setting-description">{description}</div>
+        </div>
+    );
+}
 
 const buttonSettings = definePluginSettings({
     shuffleColor: {
-        type: OptionType.STRING,
-        displayName: "Shuffle active color",
-        description: "Hex color used for the Shuffle button while it is active.",
-        placeholder: "#8A2BE2",
-        default: "#8A2BE2"
+        type: OptionType.COMPONENT,
+        component: (props: any) => (
+            <ColorPicker
+                settingKey="shuffleColor"
+                label="Shuffle active color"
+                description="Click the color box to open the picker, or choose a preset."
+                setValue={props.setValue}
+            />
+        ),
+        default: DEFAULT_COLOR
     },
     loopColor: {
-        type: OptionType.STRING,
-        displayName: "Loop active color",
-        description: "Hex color used for the Loop button while it is active.",
-        placeholder: "#8A2BE2",
-        default: "#8A2BE2"
+        type: OptionType.COMPONENT,
+        component: (props: any) => (
+            <ColorPicker
+                settingKey="loopColor"
+                label="Loop active color"
+                description="Click the color box to open the picker, or choose a preset."
+                setValue={props.setValue}
+            />
+        ),
+        default: DEFAULT_COLOR
     }
 });
 
@@ -62,8 +131,9 @@ function formatTime(seconds: number) {
         : `${m}:${String(s).padStart(2, "0")}`;
 }
 
-function useRiffState(): RiffState | null {
+function useRiffState(): { state: RiffState | null; refresh: () => void } {
     const [state, setState] = useState<RiffState | null>(null);
+    const [refreshKey, setRefreshKey] = useState(0);
 
     useEffect(() => {
         let alive = true;
@@ -82,9 +152,11 @@ function useRiffState(): RiffState | null {
             alive = false;
             clearInterval(interval);
         };
-    }, []);
+    }, [refreshKey]);
 
-    return state;
+    const refresh = () => setRefreshKey(key => key + 1);
+
+    return { state, refresh };
 }
 
 function sendCommand(type: RiffCommandType, value?: number) {
@@ -93,7 +165,7 @@ function sendCommand(type: RiffCommandType, value?: number) {
 }
 
 function RiffPanelComponent() {
-    const state = useRiffState();
+    const { state, refresh } = useRiffState();
     const colors = buttonSettings.use(["shuffleColor", "loopColor"]);
     const shuffleColor = normalizeColor(colors.shuffleColor, "#8A2BE2");
     const loopColor = normalizeColor(colors.loopColor, "#8A2BE2");
@@ -143,6 +215,27 @@ function RiffPanelComponent() {
         });
     };
 
+    const renderUpdateButton = () => {
+        if (!update?.hasUpdate || !update.downloadUrl) return null;
+
+        return (
+            <button
+                className={`vc-riff-ctl vc-riff-update${updateBusy ? " disabled" : ""}`}
+                type="button"
+                aria-label="Update available"
+                title={updateBusy ? "Updating..." : `Update to ${update.latestVersion ?? ""}`}
+                disabled={updateBusy}
+                onClick={applyUpdate}
+            >
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="7 10 12 15 17 10" />
+                    <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+            </button>
+        );
+    };
+
     const connected = !!state && Date.now() - state.updatedAt < STALE_AFTER_MS;
     const track = connected ? state!.track : null;
     const playing = connected ? state!.isPlaying : false;
@@ -150,13 +243,74 @@ function RiffPanelComponent() {
     const shuffle = connected ? state!.shuffle : false;
     const loop = connected ? state!.loop : false;
     const position = dragPosition ?? (connected ? state!.position || 0 : 0);
+    const [loopPending, setLoopPending] = useState(false);
+    const [loopError, setLoopError] = useState<string | null>(null);
+    const loopRef = useRef(loop);
+
+    useEffect(() => {
+        loopRef.current = loop;
+    }, [loop]);
 
     useEffect(() => {
         setCoverBroken(false);
         setDragPosition(null);
     }, [track?.id, track?.thumbnail]);
 
-    if (!connected || !track) return null;
+    const toggleLoop = () => {
+        if (loopPending) return;
+        const before = loop;
+        setLoopPending(true);
+        setLoopError(null);
+        sendCommand("loop");
+        window.setTimeout(() => {
+            setLoopPending(false);
+            if (loopRef.current === before) {
+                setLoopError("Loop did not change. Check that Riff is running and connected.");
+            } else {
+                setLoopError(null);
+            }
+        }, 1800);
+    };
+
+    if (!connected || !track) {
+        const status = !state
+            ? "Waiting for Riff…"
+            : !connected
+                ? "Lost connection to Riff…"
+                : "No track loaded in Riff";
+        const hint = !state
+            ? "Start Riff and keep it running to control playback from Discord."
+            : !connected
+                ? "Restart Riff if it was just updated, then wait a moment."
+                : "Start a track in Riff to use the player controls.";
+
+        return (
+            <div className="vc-riff-player vc-riff-disconnected" data-riff-build={BUILD_MARKER}>
+                <div className="vc-riff-disconnected-head">
+                    <span className="vc-riff-status-dot" aria-hidden="true" />
+                    <div className="vc-riff-titles">
+                        <div className="vc-riff-title">Riff Controls</div>
+                        <div className="vc-riff-artist">{status}</div>
+                    </div>
+                    <button
+                        className="vc-riff-ctl vc-riff-refresh"
+                        type="button"
+                        onClick={refresh}
+                        aria-label="Refresh Riff status"
+                        title="Refresh"
+                    >
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                            <polyline points="21 3 21 9 15 9" />
+                        </svg>
+                    </button>
+                </div>
+                <div className="vc-riff-update-note">{hint}</div>
+                {renderUpdateButton()}
+                {updateMessage ? <div className="vc-riff-update-note">{updateMessage}</div> : null}
+            </div>
+        );
+    }
 
     const commitSeek = () => {
         if (dragPosition == null) return;
@@ -169,7 +323,7 @@ function RiffPanelComponent() {
     const progressStyle = { "--vc-riff-progress": `${progressPct}%` } as CSSProperties;
 
     return (
-        <div className="vc-riff-player">
+        <div className="vc-riff-player" data-riff-build={BUILD_MARKER}>
             <div className="vc-riff-info">
                 {track.thumbnail && !coverBroken ? (
                     <img
@@ -228,7 +382,7 @@ function RiffPanelComponent() {
                     aria-label="Shuffle"
                     aria-pressed={shuffle}
                     title="Shuffle"
-                    style={shuffle ? { color: shuffleColor, backgroundColor: withAlpha(shuffleColor, 0.18) } : undefined}
+                    style={shuffle ? { color: shuffleColor, backgroundColor: withAlpha(shuffleColor, 0.22), boxShadow: "inset 0 0 0 1px currentColor" } : undefined}
                     onClick={() => sendCommand("shuffle")}
                 >
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -236,22 +390,7 @@ function RiffPanelComponent() {
                     </svg>
                 </button>
 
-                {update?.hasUpdate && update.downloadUrl ? (
-                    <button
-                        className={`vc-riff-ctl vc-riff-update${updateBusy ? " disabled" : ""}`}
-                        type="button"
-                        aria-label="Update available"
-                        title={updateBusy ? "Updating..." : `Update to ${update.latestVersion ?? ""}`}
-                        disabled={updateBusy}
-                        onClick={applyUpdate}
-                    >
-                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                            <polyline points="7 10 12 15 17 10" />
-                            <line x1="12" y1="15" x2="12" y2="3" />
-                        </svg>
-                    </button>
-                ) : null}
+                {renderUpdateButton()}
 
                 <button
                     className="vc-riff-ctl"
@@ -293,12 +432,16 @@ function RiffPanelComponent() {
                 </button>
 
                 <button
-                    className={`vc-riff-ctl${loop ? " active" : ""}`}
-                    aria-label="Loop"
+                    className={`vc-riff-ctl${loop ? " active" : ""}${loopPending ? " pending" : ""}`}
+                    type="button"
+                    aria-label={loop ? "Loop (on)" : "Loop"}
                     aria-pressed={loop}
-                    title="Loop"
-                    style={loop ? { color: loopColor, backgroundColor: withAlpha(loopColor, 0.18) } : undefined}
-                    onClick={() => sendCommand("loop")}
+                    aria-busy={loopPending}
+                    title={loopPending ? "Loop: updating" : loop ? "Loop: on" : "Loop: off"}
+                    style={loop
+                        ? { color: loopColor, backgroundColor: withAlpha(loopColor, 0.24), boxShadow: "inset 0 0 0 1px currentColor" }
+                        : undefined}
+                    onClick={toggleLoop}
                 >
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                         <polyline points="17 1 21 5 17 9" />
@@ -309,6 +452,7 @@ function RiffPanelComponent() {
                 </button>
             </div>
 
+            {loopError ? <div className="vc-riff-error">{loopError}</div> : null}
             {updateMessage ? <div className="vc-riff-update-note">{updateMessage}</div> : null}
         </div>
     );

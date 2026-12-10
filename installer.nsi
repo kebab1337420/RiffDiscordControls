@@ -8,7 +8,7 @@ SetCompressor /SOLID lzma
 ${Using:StrFunc} StrTrimNewLines
 
 !define APP_NAME "Riff Discord Controls"
-!define APP_VERSION "1.2.1"
+!define APP_VERSION "1.2.3"
 !define APP_PUBLISHER "kebab1337420"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\RiffDiscordControls"
 
@@ -21,7 +21,7 @@ BrandingText "${APP_NAME} ${APP_VERSION}"
 ShowInstDetails show
 ShowUninstDetails show
 
-VIProductVersion "1.2.1.0"
+VIProductVersion "1.2.3.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "FileDescription" "${APP_NAME} Setup"
 VIAddVersionKey "FileVersion" "${APP_VERSION}"
@@ -30,6 +30,10 @@ VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 Var RiffDataDir
 Var RiffDirEdit
 Var RiffDirBrowse
+Var ResultOK
+Var VencordOK
+Var RiffOK
+Var ResultMsg
 
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TITLE "Installing ${APP_NAME}"
@@ -48,6 +52,10 @@ Page custom RiffDirPageCreate RiffDirPageLeave
 !insertmacro MUI_LANGUAGE "English"
 
 Function .onInit
+    StrCpy $ResultOK "1"
+    StrCpy $VencordOK "0"
+    StrCpy $RiffOK "0"
+    StrCpy $ResultMsg ""
     InitPluginsDir
     File /oname=$PLUGINSDIR\detect-riff-dir.ps1 "scripts\detect-riff-dir.ps1"
     nsExec::ExecToStack 'powershell -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\detect-riff-dir.ps1"'
@@ -105,6 +113,7 @@ Section "-Application"
     SetOutPath "$INSTDIR\helpers"
     File "scripts\enable-riff-plugin.ps1"
     File "scripts\build-vencord.ps1"
+    File "scripts\finalize-install.ps1"
 
     WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
     WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"
@@ -130,7 +139,12 @@ Section "Riff plugin (player)" SEC_RIFF
     SetDetailsPrint lastused
 
     ${If} $0 != "0"
+        StrCpy $ResultOK "0"
+        StrCpy $RiffOK "0"
+        StrCpy $ResultMsg "Could not enable the Riff plugin in plugins.json."
         MessageBox MB_ICONEXCLAMATION "Could not enable the plugin in plugins.json (code $0). Check permissions on $RiffDataDir\plugins." /SD IDOK
+    ${Else}
+        StrCpy $RiffOK "1"
     ${EndIf}
 
     WriteRegStr HKCU "${UNINST_KEY}" "RiffDataDir" "$RiffDataDir"
@@ -138,6 +152,9 @@ SectionEnd
 
 Section "Vencord panel (Discord)" SEC_VENCORD
     ${IfNot} ${FileExists} "$APPDATA\Vencord\package.json"
+        StrCpy $ResultOK "0"
+        StrCpy $VencordOK "0"
+        StrCpy $ResultMsg "Vencord was not found; the Discord panel was not installed."
         MessageBox MB_ICONEXCLAMATION "Vencord (source installation) was not found in $APPDATA\Vencord. The Discord panel will not be installed." /SD IDOK
     ${Else}
         SetOutPath "$APPDATA\Vencord\src\userplugins\riffControls"
@@ -149,11 +166,50 @@ Section "Vencord panel (Discord)" SEC_VENCORD
         Pop $0
         SetDetailsPrint lastused
 
-        ${If} $0 != "0"
+        ${If} $0 == "0"
+            StrCpy $VencordOK "1"
+        ${Else}
+            StrCpy $VencordOK "0"
+            StrCpy $ResultOK "0"
+            StrCpy $ResultMsg "Vencord build failed."
             MessageBox MB_ICONEXCLAMATION "Vencord build failed (code $0).$\r$\n$\r$\nCheck the log: $TEMP\RiffDiscordControls-build.log$\r$\nThe plugin files were copied successfully; you can rebuild manually." /SD IDOK
         ${EndIf}
     ${EndIf}
 SectionEnd
+
+Function WriteInstallResult
+    ${If} $VencordOK != "1"
+        StrCpy $ResultOK "0"
+    ${EndIf}
+    ${If} $RiffOK != "1"
+        StrCpy $ResultOK "0"
+    ${EndIf}
+
+    nsExec::ExecToStack 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\helpers\finalize-install.ps1" -VencordDir "$APPDATA\Vencord" -Marker "riff-controls-build-1.2.3" -RiffPluginPath "$RiffDataDir\plugins\riff-discord-controls.js" -ResultPath "$LOCALAPPDATA\RiffDiscordControls\install-result.json" -Version "${APP_VERSION}" -RiffEnabled "$RiffOK" -VencordBuild "$VencordOK"'
+    Pop $0
+    Pop $1
+
+    ${If} $0 == "0"
+        StrCpy $ResultOK "1"
+        StrCpy $ResultMsg ""
+    ${Else}
+        StrCpy $ResultOK "0"
+        StrCpy $ResultMsg "Installation checks failed. See the install result file."
+    ${EndIf}
+FunctionEnd
+
+Function .onInstSuccess
+    Call WriteInstallResult
+    ${If} $ResultOK != "1"
+        MessageBox MB_ICONEXCLAMATION "Installation finished with checks: $ResultMsg Result: $LOCALAPPDATA\\RiffDiscordControls\\install-result.json" /SD IDOK
+    ${EndIf}
+FunctionEnd
+
+Function .onInstFailed
+    StrCpy $RiffOK "0"
+    StrCpy $VencordOK "0"
+    Call WriteInstallResult
+FunctionEnd
 
 LangString DESC_Riff ${LANG_ENGLISH} "Installs the plugin in Riff and enables it in plugins.json."
 LangString DESC_Vencord ${LANG_ENGLISH} "Installs the panel in Vencord and rebuilds Vencord."

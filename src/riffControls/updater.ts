@@ -1,6 +1,7 @@
+import { createHash } from "crypto";
 import { get } from "https";
 import { spawn } from "child_process";
-import { createWriteStream } from "fs";
+import { createWriteStream, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { pipeline } from "stream/promises";
@@ -16,6 +17,29 @@ export interface UpdateInfo {
     downloadUrl: string | null;
     releaseUrl: string | null;
     error: string | null;
+}
+
+const RESULT_PATH = join(process.env.LOCALAPPDATA || tmpdir(), "RiffDiscordControls", "install-result.json");
+
+function readInstallResult(expectedVersion: string): { ok: boolean; message: string } {
+    try {
+        const result = JSON.parse(readFileSync(RESULT_PATH, "utf8"));
+        if (!result || result.ok !== true) {
+            return { ok: false, message: `install result failed: ${result?.message ?? "unknown error"}` };
+        }
+        if (result.version !== expectedVersion) {
+            return { ok: false, message: `install result version ${result.version} does not match ${expectedVersion}` };
+        }
+        if (result.vencordBuild !== true) {
+            return { ok: false, message: "Vencord build was not verified" };
+        }
+        if (result.riffPlugin !== true) {
+            return { ok: false, message: "Riff plugin was not verified" };
+        }
+        return { ok: true, message: "install verified" };
+    } catch {
+        return { ok: false, message: "install result missing or unreadable" };
+    }
 }
 
 function parseVersion(value: string): number[] | null {
@@ -65,6 +89,42 @@ async function readJson(url: string, headers: Record<string, string>): Promise<a
     return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
+async function readText(url: string, headers: Record<string, string>): Promise<string> {
+    const response = await request(url, headers);
+    const chunks: Buffer[] = [];
+    for await (const chunk of response) chunks.push(chunk as Buffer);
+    return Buffer.concat(chunks).toString("utf8");
+}
+
+async function verifyChecksum(version: string, exePath: string): Promise<{ ok: boolean; message: string }> {
+    try {
+        const release = await readJson(`https://api.github.com/repos/${REPO}/releases/tags/v${version}`, {
+            "User-Agent": USER_AGENT,
+            Accept: "application/vnd.github+json"
+        });
+        const checksumAsset = (Array.isArray(release.assets) ? release.assets : [])
+            .find((item: any) => item?.name === "SHA256SUMS.txt");
+        if (!checksumAsset || typeof checksumAsset.browser_download_url !== "string") {
+            return { ok: false, message: "SHA256SUMS.txt is missing from the release" };
+        }
+
+        const text = await readText(checksumAsset.browser_download_url, { "User-Agent": USER_AGENT });
+        const fileName = `RiffDiscordControls-Setup-${version}.exe`;
+        const line = text.split(/\r?\n/).find((entry) => {
+            const parts = entry.trim().split(/\s+/);
+            return parts.length >= 2 && parts[parts.length - 1].replace(/^\*/, "") === fileName;
+        });
+        const expected = line?.trim().split(/\s+/)[0]?.toLowerCase();
+        const actual = createHash("sha256").update(readFileSync(exePath)).digest("hex");
+
+        if (!expected) return { ok: false, message: "SHA256SUMS.txt does not contain the installer" };
+        if (expected !== actual) return { ok: false, message: "SHA256 checksum mismatch" };
+        return { ok: true, message: "checksum verified" };
+    } catch (error) {
+        return { ok: false, message: `checksum verification failed: ${error instanceof Error ? error.message : String(error)}` };
+    }
+}
+
 export async function checkUpdate(currentVersion: string): Promise<UpdateInfo> {
     const current = parseVersion(currentVersion);
     if (!current) {
@@ -98,21 +158,22 @@ export async function checkUpdate(currentVersion: string): Promise<UpdateInfo> {
         }
 
         const assets = Array.isArray(release.assets) ? release.assets : [];
+        const exactName = `RiffDiscordControls-Setup-${latest.join(".")}.exe`;
         const asset = assets.find((item: any) =>
             typeof item?.name === "string"
-            && /\.exe$/i.test(item.name)
-            && item.name.toLowerCase().includes(`-${latest.join(".")}`)
+            && item.name.toLowerCase() === exactName.toLowerCase()
         );
+        const available = compareVersions(current, latest) < 0;
 
         return {
             currentVersion,
             latestVersion: latest.join("."),
-            hasUpdate: compareVersions(current, latest) < 0,
+            hasUpdate: available && !!asset,
             downloadUrl: typeof asset?.browser_download_url === "string" ? asset.browser_download_url : null,
             releaseUrl: typeof release.html_url === "string"
                 ? release.html_url
                 : `https://github.com/${REPO}/releases/tag/${tag}`,
-            error: null
+            error: available && !asset ? `No installer asset for ${latest.join(".")}` : null
         };
     } catch (error) {
         return {
@@ -133,6 +194,17 @@ export async function installUpdate(downloadUrl: string, latestVersion: string):
         const response = await request(downloadUrl, { "User-Agent": USER_AGENT });
         await pipeline(response, createWriteStream(target));
 
+        const checksum = await verifyChecksum(latestVersion, target);
+        if (!checksum.ok) {
+            return { ok: false, message: `Update aborted: ${checksum.message}.` };
+        }
+
+        try {
+            rmSync(RESULT_PATH, { force: true });
+        } catch {
+            // Ignore a missing old result.
+        }
+
         const child = spawn(target, ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]);
         const code = await new Promise<number | null>((resolve) => {
             child.on("close", (exitCode) => resolve(exitCode));
@@ -140,7 +212,11 @@ export async function installUpdate(downloadUrl: string, latestVersion: string):
         });
 
         if (code === 0) {
-            return { ok: true, message: `Update ${latestVersion} installed. Restart Discord and Riff to apply it.` };
+            const verification = readInstallResult(latestVersion);
+            if (!verification.ok) {
+                return { ok: false, message: `Installer exited 0 but ${verification.message}.` };
+            }
+            return { ok: true, message: `Update ${latestVersion} installed and verified. Restart Discord and Riff to apply it.` };
         }
 
         return { ok: false, message: `Installer exited with code ${code ?? "unknown"}.` };
