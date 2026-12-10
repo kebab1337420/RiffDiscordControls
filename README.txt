@@ -7,9 +7,10 @@ FEATURES
 - Play/pause, previous, next, volume, shuffle.
 - Loop: toggles Riff repeat. The button is highlighted when loop is active and stays in sync. The panel waits for the repeat state to change and shows an error if it does not; the Riff plugin tries the repeat button, then supported APIs, and detects loop via the button, ARIA state, Riff APIs, and storage keys.
 - Active Shuffle/Loop buttons use a violet (#8A2BE2 by default). In Vencord settings, open RiffControls and use the color picker (native color wheel plus presets) to choose the Shuffle/Loop active color.
+- Queue panel: click the three-bar button at the far left of the player to open the queue. Click a track to play it, drag tracks to reorder them, and close it with the × button. The panel reads the full queue from Riff (not just the current track).
 - 250 ms polling on both sides, with stale state invalidation after 5 s; the panel returns automatically when communication resumes.
 - The panel stays visible while playback is paused (the old 5-minute auto-hide was removed).
-- Auto-updater: checks GitHub releases on startup and every 6 hours. If a newer version exists, a download icon appears; clicking it verifies the SHA256 checksum from SHA256SUMS.txt, runs the new installer silently, verifies the install result (version, Vencord build, Riff plugin), and restarts Discord automatically. Riff may need a restart to load the updated plugin.
+- Auto-updater: checks GitHub releases on startup and every 30 minutes. If a newer version exists, a download icon appears; clicking it verifies the SHA256 checksum from SHA256SUMS.txt, runs the new installer silently, verifies the install result (version, Vencord build, Riff plugin), and restarts Discord automatically. Riff may need a restart to load the updated plugin.
 - The bridge listens on 127.0.0.1 only. The shared token is in the public source, so it is not a secret; it blocks casual web requests, not local malware. Do not expose the bridge or port 52731 on the network.
 
 INSTALLATION
@@ -20,6 +21,7 @@ INSTALLATION
 Requirements: Riff and a source Vencord installation (%APPDATA%\Vencord). The installer needs Node.js/pnpm and Vencord dependencies for its integrated build; if Vencord is not installed, the Discord panel will not be installed.
 
 USAGE
+- Queue: click the three-bar button at the far left of the player panel to open the queue. Click a track to play it, drag a track onto another to reorder the queue, and press × to close. If the panel shows "No queue data", Riff is not exposing its queue yet; update the Riff plugin and restart Riff.
 - Loop: click the loop icon in the panel. It sits at the far right, next to Skip. Riff switches to repeat and the icon stays highlighted; if the state does not change within a few seconds, the panel shows an error instead of pretending it worked.
 - Update: click the download icon when shown. The downloaded installer runs silently, verifies the install result, and restarts Discord automatically; Riff may need a restart to load the updated plugin.
 

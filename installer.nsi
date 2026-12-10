@@ -8,7 +8,7 @@ SetCompressor /SOLID lzma
 ${Using:StrFunc} StrTrimNewLines
 
 !define APP_NAME "Riff Discord Controls"
-!define APP_VERSION "1.2.7"
+!define APP_VERSION "1.2.11"
 !define APP_PUBLISHER "kebab1337420"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\RiffDiscordControls"
 
@@ -21,7 +21,7 @@ BrandingText "${APP_NAME} ${APP_VERSION}"
 ShowInstDetails show
 ShowUninstDetails show
 
-VIProductVersion "1.2.7.0"
+VIProductVersion "1.2.11.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "FileDescription" "${APP_NAME} Setup"
 VIAddVersionKey "FileVersion" "${APP_VERSION}"
@@ -185,7 +185,7 @@ Function WriteInstallResult
         StrCpy $ResultOK "0"
     ${EndIf}
 
-    nsExec::ExecToStack 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\helpers\finalize-install.ps1" -VencordDir "$APPDATA\Vencord" -Marker "riff-controls-build-1.2.7" -RiffPluginPath "$RiffDataDir\plugins\riff-discord-controls.js" -ResultPath "$LOCALAPPDATA\RiffDiscordControls\install-result.json" -Version "${APP_VERSION}" -RiffEnabled "$RiffOK" -VencordBuild "$VencordOK"'
+    nsExec::ExecToStack 'powershell -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\helpers\finalize-install.ps1" -VencordDir "$APPDATA\Vencord" -Marker "riff-controls-build-1.2.11" -RiffPluginPath "$RiffDataDir\plugins\riff-discord-controls.js" -ResultPath "$LOCALAPPDATA\RiffDiscordControls\install-result.json" -Version "${APP_VERSION}" -RiffEnabled "$RiffOK" -VencordBuild "$VencordOK"'
     Pop $0
     Pop $1
 

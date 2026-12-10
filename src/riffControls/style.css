@@ -1,7 +1,47 @@
 .vc-riff-player {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
     padding: 12px;
     border-bottom: 1px solid var(--border-subtle);
     color: var(--text-default);
+}
+
+.vc-riff-main-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.vc-riff-main {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.vc-riff-queue-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: var(--background-mod-strong);
+    color: var(--interactive-icon-active);
+    cursor: pointer;
+}
+
+.vc-riff-queue-toggle:hover {
+    background: var(--background-modifier-hover);
+    color: var(--text-strong);
+}
+
+.vc-riff-queue-toggle.active {
+    background: var(--background-modifier-selected);
+    color: var(--interactive-text-active);
 }
 
 .vc-riff-info {
@@ -276,14 +316,10 @@
 }
 
 .vc-riff-queue-panel {
-    position: absolute;
-    top: calc(100% + 8px);
-    right: 0;
-    z-index: 1000;
     display: flex;
     flex-direction: column;
     gap: 6px;
-    width: 280px;
+    width: 100%;
     max-height: 340px;
     padding: 8px;
     border-radius: 8px;

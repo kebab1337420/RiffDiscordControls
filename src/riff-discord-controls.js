@@ -1,7 +1,7 @@
 /**
  * @name Discord Controls
  * @author kebab1337420
- * @version 1.2.7
+ * @version 1.2.11
  * @description Lets the Vencord RiffControls plugin read Riff's playback state and control it from Discord.
  */
 const SERVICE = "riff-controls";
@@ -192,20 +192,6 @@ function readDebug() {
         return out;
     };
 
-    const normalizeQueueItem = (value, index) => {
-        if (!value || typeof value !== "object") return { index, value };
-        return {
-            index,
-            id: value.id ?? value.trackId ?? value.identifier ?? value.mediaId,
-            title: value.title ?? value.name,
-            artist: value.artist ?? value.artistName,
-            album: value.album,
-            thumbnail: value.thumbnail ?? value.artwork ?? value.cover,
-            url: value.url ?? value.uri,
-            duration: value.duration
-        };
-    };
-
     const objectInfo = (value) => safe(() => {
         if (!value || (typeof value !== "object" && typeof value !== "function")) return null;
         const keys = Object.getOwnPropertyNames(value);
@@ -235,9 +221,19 @@ function readDebug() {
         if (!queueObject || typeof queueObject.get !== "function") return [];
         const items = [];
         for (let i = 0; i < 500; i++) {
-            const item = safe(() => queueObject.get(i));
-            if (!item) break;
-            const normalized = normalizeQueueItem(item, i);
+            const raw = safe(() => queueObject.get(i));
+            if (!raw) break;
+            const plain = simpleValue(raw);
+            const normalized = {
+                index: i,
+                id: plain.id ?? plain.trackId ?? plain.identifier ?? plain.mediaId,
+                title: plain.title ?? plain.name ?? plain.trackTitle,
+                artist: plain.artist ?? plain.artistName ?? plain.artist_name,
+                album: plain.album,
+                thumbnail: plain.thumbnail ?? plain.artwork ?? plain.cover,
+                url: plain.url ?? plain.uri,
+                duration: plain.duration
+            };
             if (!normalized.title && !normalized.id) break;
             items.push(normalized);
             if (items.length >= 500) break;
