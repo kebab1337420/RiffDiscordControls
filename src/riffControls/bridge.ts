@@ -10,6 +10,7 @@ import type { RiffCommand, RiffCommandType, RiffState, RiffTrack } from "./types
 export const DEFAULT_PORT = 52731;
 const PORT_ATTEMPTS = 10;
 const SERVICE_NAME = "riff-controls";
+export const AUTH_TOKEN = "riff-controls-5f3c9a7e2d8b41a69c0e4f7d2b8a1c3e";
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_PENDING_COMMANDS = 25;
 const MAX_DURATION = 24 * 60 * 60;
@@ -131,6 +132,10 @@ async function handleRequest(req: import("http").IncomingMessage, res: ServerRes
         res.writeHead(204);
         res.end();
         return;
+    }
+
+    if (req.headers["x-riff-controls-token"] !== AUTH_TOKEN) {
+        return sendJson(res, 401, { ok: false, error: "Unauthorized" });
     }
 
     const path = (req.url ?? "").split("?")[0];

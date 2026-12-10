@@ -1,13 +1,14 @@
 /**
  * @name Discord Controls
- * @author Alaric
- * @version 1.2.0
+ * @author kebab1337420
+ * @version 1.2.1
  * @description Lets the Vencord RiffControls plugin read Riff's playback state and control it from Discord.
  */
 const SERVICE = "riff-controls";
 const START_PORT = 52731;
 const PORT_ATTEMPTS = 10;
-const POLL_MS = 500;
+const POLL_MS = 250;
+const TOKEN = "riff-controls-5f3c9a7e2d8b41a69c0e4f7d2b8a1c3e";
 
 let port = null;
 let stopped = false;
@@ -16,8 +17,12 @@ let busy = false;
 function requestJson(url, options, timeoutMs) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
-    const finalOptions = Object.assign({ cache: "no-store", signal: controller.signal }, options || {});
-    return fetch(url, finalOptions)
+    const requestOptions = Object.assign({ cache: "no-store", signal: controller.signal }, options || {});
+    requestOptions.headers = Object.assign(
+        { "x-riff-controls-token": TOKEN },
+        (options && options.headers) || {}
+    );
+    return fetch(url, requestOptions)
         .then((response) => (response.ok ? response.json() : null))
         .catch(() => null)
         .finally(() => clearTimeout(timeout));

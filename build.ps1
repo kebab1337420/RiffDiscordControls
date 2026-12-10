@@ -10,7 +10,7 @@ $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe'
 
 foreach ($path in @($riffPlugin, $vencordPlugin)) {
     if (-not (Test-Path -LiteralPath $path)) {
-        throw "Source introuvable : $path"
+        throw "Source not found: $path"
     }
 }
 if (-not (Test-Path -LiteralPath $makensis)) {
@@ -31,15 +31,15 @@ Push-Location $root
 try {
     & $makensis /V2 'installer.nsi'
     if ($LASTEXITCODE -ne 0) {
-        throw "makensis a echoue (code $LASTEXITCODE)"
+        throw "makensis failed (code $LASTEXITCODE)"
     }
 } finally {
     Pop-Location
 }
 
-$exe = Join-Path $dist 'RiffDiscordControls-Setup-1.2.0.exe'
+$exe = Join-Path $dist 'RiffDiscordControls-Setup-1.2.1.exe'
 if (-not (Test-Path -LiteralPath $exe)) {
-    throw "Installeur non genere : $exe"
+    throw "Installer not generated: $exe"
 }
 
 Get-Item -LiteralPath $exe | Select-Object FullName, Length, LastWriteTime

@@ -4,7 +4,8 @@
  */
 
 import ErrorBoundary from "@components/ErrorBoundary";
-import definePlugin, { PluginNative } from "@utils/types";
+import { definePluginSettings } from "@api/Settings";
+import definePlugin, { OptionType, PluginNative } from "@utils/types";
 import { useEffect, useState } from "@webpack/common";
 import type { ComponentType, CSSProperties } from "react";
 
@@ -13,11 +14,40 @@ import "./style.css";
 
 const Native = VencordNative.pluginHelpers.RiffControls as PluginNative<typeof import("./native")>;
 
-const STATE_POLL_MS = 500;
+const STATE_POLL_MS = 250;
 const STALE_AFTER_MS = 5000;
-const HIDE_AFTER_PAUSE_MS = 5 * 60 * 1000;
-const VERSION = "1.2.0";
+const VERSION = "1.2.1";
 const UPDATE_CHECK_MS = 6 * 60 * 60 * 1000;
+
+const buttonSettings = definePluginSettings({
+    shuffleColor: {
+        type: OptionType.STRING,
+        displayName: "Shuffle active color",
+        description: "Hex color used for the Shuffle button while it is active.",
+        placeholder: "#8A2BE2",
+        default: "#8A2BE2"
+    },
+    loopColor: {
+        type: OptionType.STRING,
+        displayName: "Loop active color",
+        description: "Hex color used for the Loop button while it is active.",
+        placeholder: "#8A2BE2",
+        default: "#8A2BE2"
+    }
+});
+
+function normalizeColor(value: unknown, fallback: string): string {
+    if (typeof value !== "string") return fallback;
+    const color = value.trim();
+    return /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(color) ? color : fallback;
+}
+
+function withAlpha(hex: string, alpha: number): string {
+    const value = hex.replace("#", "");
+    const full = value.length === 3 ? value.split("").map((char) => char + char).join("") : value;
+    const alphaHex = Math.round(Math.min(1, Math.max(0, alpha)) * 255).toString(16).padStart(2, "0");
+    return `#${full}${alphaHex}`;
+}
 
 function formatTime(seconds: number) {
     if (!Number.isFinite(seconds) || seconds < 0) seconds = 0;
@@ -64,9 +94,11 @@ function sendCommand(type: RiffCommandType, value?: number) {
 
 function RiffPanelComponent() {
     const state = useRiffState();
+    const colors = buttonSettings.use(["shuffleColor", "loopColor"]);
+    const shuffleColor = normalizeColor(colors.shuffleColor, "#8A2BE2");
+    const loopColor = normalizeColor(colors.loopColor, "#8A2BE2");
     const [dragPosition, setDragPosition] = useState<number | null>(null);
     const [coverBroken, setCoverBroken] = useState(false);
-    const [hideAfterPause, setHideAfterPause] = useState(false);
     const [update, setUpdate] = useState<RiffUpdateInfo | null>(null);
     const [updateBusy, setUpdateBusy] = useState(false);
     const [updateMessage, setUpdateMessage] = useState<string | null>(null);
@@ -124,15 +156,7 @@ function RiffPanelComponent() {
         setDragPosition(null);
     }, [track?.id, track?.thumbnail]);
 
-    useEffect(() => {
-        setHideAfterPause(false);
-        if (!playing) {
-            const timeout = setTimeout(() => setHideAfterPause(true), HIDE_AFTER_PAUSE_MS);
-            return () => clearTimeout(timeout);
-        }
-    }, [playing, track?.id]);
-
-    if (!connected || !track || hideAfterPause) return null;
+    if (!connected || !track) return null;
 
     const commitSeek = () => {
         if (dragPosition == null) return;
@@ -204,25 +228,11 @@ function RiffPanelComponent() {
                     aria-label="Shuffle"
                     aria-pressed={shuffle}
                     title="Shuffle"
+                    style={shuffle ? { color: shuffleColor, backgroundColor: withAlpha(shuffleColor, 0.18) } : undefined}
                     onClick={() => sendCommand("shuffle")}
                 >
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                         <path d="M10.59 9.17 5.41 4 4 5.41l5.17 5.17 1.42-1.41ZM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5Zm.33 9.41-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13Z" />
-                    </svg>
-                </button>
-
-                <button
-                    className={`vc-riff-ctl${loop ? " active" : ""}`}
-                    aria-label="Loop"
-                    aria-pressed={loop}
-                    title="Loop"
-                    onClick={() => sendCommand("loop")}
-                >
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <polyline points="17 1 21 5 17 9" />
-                        <path d="M3 11V9a4 4 0 0 1 4-4h14" />
-                        <polyline points="7 23 3 19 7 15" />
-                        <path d="M21 13v2a4 4 0 0 1-4 4H3" />
                     </svg>
                 </button>
 
@@ -281,6 +291,22 @@ function RiffPanelComponent() {
                         <path d="M6 18l8.5-6L6 6v12ZM16 6v12h2V6h-2Z" />
                     </svg>
                 </button>
+
+                <button
+                    className={`vc-riff-ctl${loop ? " active" : ""}`}
+                    aria-label="Loop"
+                    aria-pressed={loop}
+                    title="Loop"
+                    style={loop ? { color: loopColor, backgroundColor: withAlpha(loopColor, 0.18) } : undefined}
+                    onClick={() => sendCommand("loop")}
+                >
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <polyline points="17 1 21 5 17 9" />
+                        <path d="M3 11V9a4 4 0 0 1 4-4h14" />
+                        <polyline points="7 23 3 19 7 15" />
+                        <path d="M21 13v2a4 4 0 0 1-4 4H3" />
+                    </svg>
+                </button>
             </div>
 
             {updateMessage ? <div className="vc-riff-update-note">{updateMessage}</div> : null}
@@ -313,7 +339,8 @@ export default definePlugin({
     name: "RiffControls",
     description: "Adds a Riff player above the account panel, like SpotifyControls.",
     tags: ["Media", "Activity"],
-    authors: [{ name: "Alaric", id: 0n }],
+    authors: [{ name: "kebab1337420", id: 0n }],
+    settings: buttonSettings,
 
     patches: [
         {
