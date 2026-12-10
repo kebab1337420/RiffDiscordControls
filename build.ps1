@@ -14,7 +14,7 @@ foreach ($path in @($riffPlugin, $vencordPlugin)) {
     }
 }
 if (-not (Test-Path -LiteralPath $makensis)) {
-    throw "makensis.exe introuvable : $makensis"
+    throw "makensis.exe not found: $makensis"
 }
 
 if (Test-Path -LiteralPath $payload) {
