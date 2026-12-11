@@ -13,6 +13,9 @@ const TOKEN = "riff-controls-5f3c9a7e2d8b41a69c0e4f7d2b8a1c3e";
 let port = null;
 let stopped = false;
 let busy = false;
+let lastGoodSnapshot = null;
+let lastPushOkAt = 0;
+let watchdogBusy = false;
 
 function requestJson(url, options, timeoutMs) {
     const controller = new AbortController();
@@ -729,15 +732,68 @@ async function pullCommands() {
     }
 }
 
+async function pushOnce() {
+    if (stopped) return false;
+    if (!port && !(await discover())) return false;
+    let body = null;
+    try {
+        body = snapshot();
+    } catch (error) {
+        console.warn("[riff-discord-controls] snapshot failed, pushing last known state", error);
+    }
+    if (!body) body = lastGoodSnapshot;
+    if (!body) return false;
+    const data = await requestJson(
+        `http://127.0.0.1:${port}/riff/state`,
+        {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body)
+        },
+        700
+    );
+    if (data) {
+        lastGoodSnapshot = body;
+        lastPushOkAt = Date.now();
+        return true;
+    }
+    port = null;
+    return false;
+}
+
 async function tick() {
     if (stopped || busy) return;
     busy = true;
     try {
         if (!port && !(await discover())) return;
-        await pushState();
-        await pullCommands();
+        await pushOnce();
+        try {
+            await pullCommands();
+        } catch (error) {
+            console.warn("[riff-discord-controls] pullCommands error", error);
+        }
+    } catch (error) {
+        // Never let a single tick kill the loop: the watchdog below keeps the
+        // bridge fed and the next tick retries.
+        console.warn("[riff-discord-controls] tick error", error);
     } finally {
         busy = false;
+    }
+}
+
+async function watchdog() {
+    if (stopped || watchdogBusy) return;
+    watchdogBusy = true;
+    try {
+        if (!port && !(await discover())) return;
+        if (Date.now() - lastPushOkAt > 8000) {
+            console.warn("[riff-discord-controls] no successful push in 8s, forcing resync");
+            await pushOnce();
+        }
+    } catch (error) {
+        console.warn("[riff-discord-controls] watchdog error", error);
+    } finally {
+        watchdogBusy = false;
     }
 }
 
@@ -758,12 +814,14 @@ if (typeof document !== "undefined") {
 patchPlaybackPersistence();
 
 const interval = setInterval(tick, POLL_MS);
+const watchdogInterval = setInterval(watchdog, 2500);
 tick();
 
 return {
     stop() {
         stopped = true;
         clearInterval(interval);
+        clearInterval(watchdogInterval);
         port = null;
         if (typeof document !== "undefined") {
             if (typeof document.removeEventListener === "function") {
