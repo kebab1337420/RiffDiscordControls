@@ -37,6 +37,7 @@ async function discover() {
         const data = await requestJson(`http://127.0.0.1:${candidate}/riff/status`, { method: "GET" }, 350);
         if (data && data.ok && data.service === SERVICE) {
             port = candidate;
+            console.log("[riff-discord-controls] discovered bridge on 127.0.0.1:" + candidate);
             return true;
         }
     }
@@ -758,7 +759,14 @@ async function pushOnce() {
         return true;
     }
     port = null;
+    console.warn("[riff-discord-controls] push failed, re-discovering bridge");
     return false;
+}
+
+function heartbeat() {
+    console.log("[riff-discord-controls] heartbeat port=" + (port ?? "none")
+        + " lastPushOkAgo=" + (lastPushOkAt ? Date.now() - lastPushOkAt : "n/a")
+        + " stopped=" + stopped);
 }
 
 async function tick() {
@@ -815,6 +823,7 @@ patchPlaybackPersistence();
 
 const interval = setInterval(tick, POLL_MS);
 const watchdogInterval = setInterval(watchdog, 2500);
+const heartbeatInterval = setInterval(heartbeat, 10000);
 tick();
 
 return {
@@ -822,6 +831,7 @@ return {
         stopped = true;
         clearInterval(interval);
         clearInterval(watchdogInterval);
+        clearInterval(heartbeatInterval);
         port = null;
         if (typeof document !== "undefined") {
             if (typeof document.removeEventListener === "function") {
