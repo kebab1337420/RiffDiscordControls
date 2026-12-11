@@ -733,9 +733,26 @@ async function pullCommands() {
     }
 }
 
+async function pushStateAll(body) {
+    let anyOk = false;
+    for (let i = 0; i < PORT_ATTEMPTS; i++) {
+        const candidate = START_PORT + i;
+        const data = await requestJson(
+            `http://127.0.0.1:${candidate}/riff/state`,
+            {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(body)
+            },
+            700
+        );
+        if (data) anyOk = true;
+    }
+    return anyOk;
+}
+
 async function pushOnce() {
     if (stopped) return false;
-    if (!port && !(await discover())) return false;
     let body = null;
     try {
         body = snapshot();
@@ -744,18 +761,20 @@ async function pushOnce() {
     }
     if (!body) body = lastGoodSnapshot;
     if (!body) return false;
-    const data = await requestJson(
-        `http://127.0.0.1:${port}/riff/state`,
-        {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(body)
-        },
-        700
-    );
-    if (data) {
+    // Push the current state to EVERY live bridge, not just one. If Riff is on a
+    // different bridge than the one the Discord panel reads (stale/second bridge),
+    // the panel still gets fresh state. Tracks the last good body for resilience.
+    const ok = await pushStateAll(body);
+    if (ok) {
         lastGoodSnapshot = body;
         lastPushOkAt = Date.now();
+        if (!port) {
+            for (let i = 0; i < PORT_ATTEMPTS; i++) {
+                const candidate = START_PORT + i;
+                const data = await requestJson(`http://127.0.0.1:${candidate}/riff/status`, { method: "GET" }, 350);
+                if (data && data.ok && data.service === SERVICE) { port = candidate; break; }
+            }
+        }
         return true;
     }
     port = null;
