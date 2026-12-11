@@ -26,6 +26,7 @@ export interface RiffState {
 }
 
 export interface RiffQueueItem {
+    queueIndex?: number;
     id?: string;
     title?: string;
     artist?: string;
@@ -40,9 +41,12 @@ export interface RiffQueueInfo {
     items: RiffQueueItem[];
     rows: string[];
     index: number;
+    queueSource?: string;
+    /** Context the currently playing track came from: "queue", "search", "quick-search", ... */
+    currentContext?: string;
 }
 
-export type RiffCommandType = "playpause" | "play" | "pause" | "next" | "prev" | "seek" | "volume" | "shuffle" | "loop" | "queuePlay" | "queueReorder";
+export type RiffCommandType = "playpause" | "play" | "pause" | "next" | "prev" | "seek" | "volume" | "shuffle" | "loop" | "queuePlay" | "queueReorder" | "searchPlay";
 
 export interface RiffUpdateInfo {
     currentVersion: string;

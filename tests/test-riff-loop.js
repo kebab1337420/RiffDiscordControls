@@ -43,6 +43,7 @@ function createEnvironment(options) {
     };
 
     const windowStub = {
+        addEventListener() {},
         toggleRepeat() {
             active = !active;
             clicks.push("api");
@@ -50,6 +51,9 @@ function createEnvironment(options) {
     };
 
     const documentStub = {
+        hidden: false,
+        addEventListener() {},
+        querySelectorAll: () => [],
         getElementById: (id) => (id === "btn-repeat" && settings.useIdButton ? button : null),
         querySelector: (selector) => {
             if (settings.useAriaButton && (selector.includes('aria-label*="repeat"') || selector.includes('aria-label*="loop"'))) return ariaButton;

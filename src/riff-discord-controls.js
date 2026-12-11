@@ -1,7 +1,7 @@
 /**
  * @name Discord Controls
  * @author kebab1337420
- * @version 1.2.11
+ * @version 1.2.18
  * @description Lets the Vencord RiffControls plugin read Riff's playback state and control it from Discord.
  */
 const SERVICE = "riff-controls";
@@ -47,6 +47,19 @@ function readTrack() {
         track = typeof Riff.getTrack === "function" ? Riff.getTrack() : null;
     } catch (error) {
         track = null;
+    }
+    if (!track || (!track.title && !track.id && !track.url)) {
+        // Fallback: after a track change Riff.getTrack() can momentarily/always
+        // return an empty object. Recover the current track from the live queue
+        // (or the audio element) so the bridge/plugin never reports "no track"
+        // and flips to disconnected on every track change.
+        const state = (typeof window !== "undefined") ? window.state : null;
+        const queued = state && Array.isArray(state.queue) && typeof state.index === "number" && state.index >= 0 && state.index < state.queue.length ? state.queue[state.index] : null;
+        const audio = typeof Riff.audio === "function" ? Riff.audio() : null;
+        const src = audio && audio.currentSrc ? audio.currentSrc : null;
+        if (queued || src) {
+            track = queued || (src ? { title: src, url: src } : null);
+        }
     }
     if (!track || (!track.title && !track.id && !track.url)) return null;
 
@@ -105,201 +118,209 @@ function snapshot() {
     };
 }
 
-function readDebug() {
-    const safe = (value) => {
-        try {
-            return value();
-        } catch {
-            return undefined;
-        }
-    };
+function normalizeQueueItem(track, queueIndex) {
+    if (track === null || track === undefined) return null;
+    if (typeof track === "string") {
+        const trimmed = track.trim();
+        if (!trimmed) return null;
+        const dash = trimmed.indexOf(" - ");
+        return {
+            queueIndex,
+            title: dash > 0 ? trimmed.slice(dash + 3) : trimmed,
+            artist: dash > 0 ? trimmed.slice(0, dash) : undefined
+        };
+    }
+    if (typeof track !== "object") return null;
 
-    const riff = (typeof Riff !== "undefined") ? Riff : {};
-    const queryAll = (selector) => typeof document?.querySelectorAll === "function"
-        ? Array.from(document.querySelectorAll(selector))
-        : [];
-
-    const queueArray = safe(() => {
-        if (Array.isArray(riff.queue)) return riff.queue;
-        const queue = riff.queue;
-        if (!queue || typeof queue !== "object") return undefined;
-        for (const key of ["items", "tracks", "list", "queue", "songs"]) {
-            if (Array.isArray(queue[key])) return queue[key];
-        }
-        for (const name of ["toArray", "getItems", "getAll", "getTracks"]) {
-            if (typeof queue[name] === "function") {
-                const value = queue[name]();
-                if (Array.isArray(value)) return value;
-            }
+    const pick = (...values) => {
+        for (const value of values) {
+            if (typeof value === "string" && value) return value;
         }
         return undefined;
-    });
-
-    const sample = (value) => Array.isArray(value)
-        ? value.slice(0, 10).map((item) => item && typeof item === "object"
-            ? {
-                id: item.id ?? item.trackId ?? item.identifier,
-                title: item.title ?? item.name,
-                artist: item.artist ?? item.artistName,
-                album: item.album,
-                thumbnail: item.thumbnail ?? item.artwork ?? item.cover,
-                url: item.url ?? item.uri,
-                duration: item.duration
-            }
-            : item)
-        : value;
-
-    const queueObject = safe(() => riff.queue);
-    const queueKeys = safe(() => queueObject ? Object.getOwnPropertyNames(queueObject) : []) || [];
-    const queueProtoKeys = safe(() => queueObject ? Object.getOwnPropertyNames(Object.getPrototypeOf(queueObject)) : []) || [];
-    const queueProps = safe(() => queueKeys.slice(0, 80).map((key) => {
-        const value = queueObject[key];
-        return {
-            key,
-            type: typeof value,
-            isArray: Array.isArray(value),
-            length: Array.isArray(value) ? value.length : undefined,
-            name: typeof value === "function" ? value.name : undefined,
-            value: safe(() => {
-                if (Array.isArray(value)) return sample(value);
-                if (value && typeof value === "object") {
-                    if (value instanceof Date) return value.toISOString();
-                    const out = {};
-                    for (const prop of Object.getOwnPropertyNames(value).slice(0, 20)) {
-                        const nested = value[prop];
-                        if (nested === null || ["string", "number", "boolean"].includes(typeof nested)) out[prop] = nested;
-                        else if (Array.isArray(nested)) out[prop] = sample(nested);
-                    }
-                    return out;
-                }
-                return value;
-            })
-        };
-    })) || [];
-
-    const simpleValue = (value, depth = 0) => {
-        if (value === null || ["string", "number", "boolean"].includes(typeof value)) return value;
-        if (typeof value === "function") return { function: value.name || "anonymous" };
-        if (Array.isArray(value)) return value.slice(0, 20).map((item) => simpleValue(item, depth + 1));
-        if (depth > 2 || !(value instanceof Object)) return String(value);
-        const out = {};
-        for (const key of Object.getOwnPropertyNames(value).slice(0, 30)) {
-            const nested = value[key];
-            if (nested === null || ["string", "number", "boolean"].includes(typeof nested)) out[key] = nested;
-            else if (Array.isArray(nested)) out[key] = nested.slice(0, 20).map((item) => simpleValue(item, depth + 1));
-            else if (nested instanceof Object) out[key] = simpleValue(nested, depth + 1);
-        }
-        return out;
     };
-
-    const objectInfo = (value) => safe(() => {
-        if (!value || (typeof value !== "object" && typeof value !== "function")) return null;
-        const keys = Object.getOwnPropertyNames(value);
-        const proto = Object.getPrototypeOf(value);
-        const protoKeys = proto && proto !== Object.prototype ? Object.getOwnPropertyNames(proto) : [];
-        return {
-            type: typeof value,
-            ctor: value.constructor && value.constructor.name,
-            keys: keys.slice(0, 120),
-            protoKeys: protoKeys.slice(0, 120),
-            props: keys.slice(0, 60).map((key) => {
-                const prop = value[key];
-                return {
-                    key,
-                    type: typeof prop,
-                    name: typeof prop === "function" ? prop.name : undefined,
-                    isArray: Array.isArray(prop),
-                    length: Array.isArray(prop) ? prop.length : undefined
-                };
-            })
-        };
-    });
-
-    const queueIndex = safe(() => queueObject && typeof queueObject.getIndex === "function" ? queueObject.getIndex() : undefined);
-    const queueContext = safe(() => queueObject && typeof queueObject.getContext === "function" ? simpleValue(queueObject.getContext()) : undefined);
-    const queueItems = safe(() => {
-        if (!queueObject || typeof queueObject.get !== "function") return [];
-        const items = [];
-        for (let i = 0; i < 500; i++) {
-            const raw = safe(() => queueObject.get(i));
-            if (!raw) break;
-            const plain = simpleValue(raw);
-            const normalized = {
-                index: i,
-                id: plain.id ?? plain.trackId ?? plain.identifier ?? plain.mediaId,
-                title: plain.title ?? plain.name ?? plain.trackTitle,
-                artist: plain.artist ?? plain.artistName ?? plain.artist_name,
-                album: plain.album,
-                thumbnail: plain.thumbnail ?? plain.artwork ?? plain.cover,
-                url: plain.url ?? plain.uri,
-                duration: plain.duration
-            };
-            if (!normalized.title && !normalized.id) break;
-            items.push(normalized);
-            if (items.length >= 500) break;
-        }
-        return items;
-    }) || [];
-    const queueRows = safe(() => queryAll("button,[role='button']")
-        .filter((element) => /sh-remove|remove from queue/i.test(`${element.className} ${element.getAttribute?.("aria-label") || ""}`))
-        .map((button) => {
-            const row = button.closest("div, li, [role='row']");
-            if (!row) return null;
-            const text = (row.innerText || row.textContent || "").trim().replace(/\s+/g, " ");
-            return text || null;
-        })
-        .filter(Boolean)) || [];
-    const queueRaw = safe(() => {
-        if (!queueObject || typeof queueObject.get !== "function") return [];
-        return [0, 1].map((index) => simpleValue(queueObject.get(index)));
-    }) || [];
-
-    const audio = safe(() => {
-        const current = typeof Riff.audio === "function" ? Riff.audio() : null;
-        if (!current) return null;
-        return {
-            keys: Object.getOwnPropertyNames(current),
-            duration: current.duration,
-            currentTime: current.currentTime,
-            volume: current.volume,
-            paused: current.paused
-        };
-    });
+    const id = track.id ?? track.trackId ?? track.identifier;
+    const title = track.title ?? track.name ?? track.trackTitle;
+    if ((title === undefined || title === null || title === "") && (id === undefined || id === null)) return null;
 
     return {
-        riffKeys: safe(() => Object.getOwnPropertyNames(riff)) || [],
-        filteredKeys: safe(() => Object.getOwnPropertyNames(riff).filter((key) => /queue|playlist|upnext|up next|track|play|next|prev|seek|volume|shuffle|repeat|audio|list/i.test(key))) || [],
-        queueType: typeof riff.queue,
-        queueCtor: safe(() => riff.queue && riff.queue.constructor ? riff.queue.constructor.name : undefined),
-        queueKeys,
-        queueProtoKeys,
-        queueProps,
-        queueSample: sample(queueArray),
         queueIndex,
-        queueContext,
+        id: id !== undefined && id !== null ? String(id) : undefined,
+        title: title !== undefined && title !== null ? String(title) : undefined,
+        artist: track.artist !== undefined && track.artist !== null ? String(track.artist) : undefined,
+        album: track.album !== undefined && track.album !== null ? String(track.album) : undefined,
+        thumbnail: pick(track.thumbnail, track.artwork, track.cover),
+        url: pick(track.url, track.uri),
+        platform: track.platform !== undefined && track.platform !== null ? String(track.platform) : undefined,
+        duration: Number.isFinite(track.duration) ? track.duration : undefined
+    };
+}
+
+// Riff keeps state.queue in playlist order and plays shuffle via state._shuffleOrder
+// (indices into state.queue). Both live on window.state from the renderer.
+
+// Restored paused sessions keep isShuffle=true but an empty _shuffleOrder until
+// playback or a manual toggle. Build the plan once so the order is real right away.
+let shuffleBootstrapKey = "";
+
+function ensureShuffleOrder(riffState) {
+    if (!riffState || !riffState.isShuffle) return;
+    if (Array.isArray(riffState._shuffleOrder) && riffState._shuffleOrder.length > 0) return;
+    if (!Array.isArray(riffState.queue) || riffState.queue.length < 2) return;
+    if (typeof riffState.queueIndex !== "number" || riffState.queueIndex < 0 || riffState.queueIndex >= riffState.queue.length) return;
+    if (typeof window === "undefined" || typeof window.onShuffleModeChanged !== "function") return;
+    const key = `${riffState.queueIndex}:${riffState.queue.length}`;
+    if (shuffleBootstrapKey === key) return;
+    shuffleBootstrapKey = key;
+    try {
+        window.onShuffleModeChanged(true);
+    } catch (error) {
+        // Keep the playlist order fallback.
+    }
+}
+
+function sameTrack(a, b) {
+    if (!a || !b) return false;
+    if (a.id !== undefined && a.id !== null && b.id !== undefined && b.id !== null && String(a.id) === String(b.id)) return true;
+    if (a.url && b.url && String(a.url) === String(b.url)) return true;
+    const aTitle = a.title ? String(a.title).trim().toLowerCase() : "";
+    const bTitle = b.title ? String(b.title).trim().toLowerCase() : "";
+    if (!aTitle || aTitle !== bTitle) return false;
+    const aArtist = a.artist ? String(a.artist).trim().toLowerCase() : "";
+    const bArtist = b.artist ? String(b.artist).trim().toLowerCase() : "";
+    return !aArtist || !bArtist || aArtist === bArtist;
+}
+
+// The quick search overlay keeps its live results on window.quickSearchState.
+// Clicking one of its rows replaces the playback queue with the whole result
+// list, so mirror that list while the overlay is open.
+function readQuickSearchTracks() {
+    if (typeof window === "undefined") return null;
+    let quick = null;
+    try {
+        quick = window.quickSearchState;
+    } catch (error) {
+        quick = null;
+    }
+    if (!quick || quick.open !== true) return null;
+    if (!quick.query || !String(quick.query).trim()) return null;
+    if (!Array.isArray(quick.tracks) || quick.tracks.length === 0) return null;
+    return quick.tracks;
+}
+
+// Legacy full search page: state.searchResults is rendered inside
+// #search-results-container on the discover view.
+function readFullSearchTracks(riffState) {
+    if (!riffState || riffState.currentView !== "discover") return null;
+    if (!riffState.searchQuery || !String(riffState.searchQuery).trim()) return null;
+    if (!Array.isArray(riffState.searchResults) || riffState.searchResults.length === 0) return null;
+    if (typeof document === "undefined") return null;
+    const container = document.getElementById("search-results-container");
+    if (!container) return null;
+    if (container.classList.contains("hidden") || container.classList.contains("view-hidden")) return null;
+    if (container.style && container.style.display === "none") return null;
+    return riffState.searchResults;
+}
+
+function readQueueSnapshot() {
+    const riffState = (typeof window !== "undefined") ? window.state : null;
+    if (!riffState) return null;
+
+    // The "queue" is always the real queue. When the current track comes from
+    // a search it may not be in the real queue; exposing the search results as
+    // the queue would make the client reorder the real queue with search
+    // positions and corrupt/disconnect it. So always return the real queue.
+    if (!Array.isArray(riffState.queue)) return null;
+
+    ensureShuffleOrder(riffState);
+
+    const queue = riffState.queue;
+    const items = [];
+    const seen = new Set();
+    const add = (queueIndex) => {
+        if (!Number.isInteger(queueIndex) || queueIndex < 0 || queueIndex >= queue.length) return;
+        if (seen.has(queueIndex)) return;
+        const item = normalizeQueueItem(queue[queueIndex], queueIndex);
+        if (!item) return;
+        seen.add(queueIndex);
+        items.push(item);
+    };
+
+    const shuffleOn = !!riffState.isShuffle;
+    const order = (shuffleOn && Array.isArray(riffState._shuffleOrder)) ? riffState._shuffleOrder : [];
+
+    for (const queueIndex of order) add(queueIndex);
+    for (let i = 0; i < queue.length; i++) add(i);
+
+    let index = items.findIndex((item) => item.queueIndex === riffState.queueIndex);
+    if (index < 0) index = -1; // current not in the real queue
+
+    return { items, index, shuffle: shuffleOn, queueLength: queue.length, source: "queue" };
+}
+
+// Riff persists only the first 40 queue tracks and restores that truncated queue
+// on startup. Expand the persisted copy to the full in-memory queue.
+let restorePlaybackPersistence = null;
+
+function patchPlaybackPersistence() {
+    try {
+        if (typeof Storage === "undefined" || typeof window === "undefined" || !window.state) return;
+        if (window.__riffDiscordControlsPersistencePatched) return;
+        const proto = Storage.prototype;
+        const original = proto.setItem;
+        const patched = function (key, value) {
+            try {
+                if (key === "riff_last_playback_state" && window.state && Array.isArray(window.state.queue)) {
+                    const data = JSON.parse(value);
+                    if (data && Array.isArray(data.queue) && data.queue.length < window.state.queue.length) {
+                        data.queue = window.state.queue.slice();
+                        value = JSON.stringify(data);
+                    }
+                }
+            } catch (error) {
+                // Leave the original value untouched.
+            }
+            return original.call(this, key, value);
+        };
+        proto.setItem = patched;
+        window.__riffDiscordControlsPersistencePatched = true;
+        restorePlaybackPersistence = () => {
+            if (proto.setItem === patched) proto.setItem = original;
+            window.__riffDiscordControlsPersistencePatched = false;
+            restorePlaybackPersistence = null;
+        };
+    } catch (error) {
+        // Persistence stays unpatched; queue still works for the current session.
+    }
+}
+
+function readDebug() {
+    let snapshot = null;
+    try {
+        snapshot = readQueueSnapshot();
+    } catch (error) {
+        snapshot = null;
+    }
+    const queueItems = snapshot ? snapshot.items : [];
+
+    // Expose the *current* track/context alongside the queue. When the current
+    // came from a search (not the real queue) the plugin must not reorder the
+    // real queue to match it: doing that desyncs Riff's playback context and
+    // drops the bridge connection.
+    const riffState = (typeof window !== "undefined") ? window.state : null;
+    const currentTrack = riffState && Array.isArray(riffState.queue) && typeof riffState.index === "number" && riffState.index >= 0 && riffState.index < riffState.queue.length ? riffState.queue[riffState.index] : null;
+
+    return {
         queueItems,
-        queueRows,
-        queueRaw,
-        apiInfo: objectInfo(riff.api),
-        libraryInfo: objectInfo(riff.library),
-        queryInfo: objectInfo(riff.query),
-        domQueue: safe(() => queryAll('[id*="queue" i], [class*="queue" i], [aria-label*="queue" i], [data-testid*="queue" i], [id*="upnext" i], [class*="upnext" i], [aria-label*="up next" i], [id*="playlist" i], [class*="playlist" i]')
-            .slice(0, 20)
-            .map((element) => ({
-                tag: element.tagName,
-                id: element.id,
-                className: element.className,
-                aria: element.getAttribute?.("aria-label"),
-                text: (element.textContent || "").slice(0, 200)
-            }))) || [],
-        buttons: safe(() => queryAll("button,[role='button']")
-            .slice(0, 200)
-            .map((element) => ({
-                id: element.id,
-                label: element.getAttribute?.("aria-label") || (element.textContent || "").trim().slice(0, 80),
-                className: element.className
-            }))) || [],
-        audio
+        queueIndex: snapshot ? snapshot.index : 0,
+        queueRows: [],
+        queueShuffled: snapshot ? snapshot.shuffle : false,
+        queueLength: snapshot ? snapshot.queueLength : 0,
+        queueSource: snapshot ? snapshot.source : "queue",
+        currentContext: (riffState && typeof riffState.currentTrackContext === "string") ? riffState.currentTrackContext : null,
+        currentId: currentTrack && currentTrack.id ? String(currentTrack.id) : null,
+        currentTitle: currentTrack && typeof currentTrack.title === "string" ? currentTrack.title : null,
+        currentArtist: currentTrack && typeof currentTrack.artist === "string" ? currentTrack.artist : null,
+        hasPlayTrack: typeof window !== "undefined" && typeof window.playTrack === "function"
     };
 }
 
@@ -428,22 +449,167 @@ function clickRepeatButton() {
     return true;
 }
 
-function ensureQueuePage() {
-    return new Promise(resolve => {
-        const nav = document.getElementById("nav-queue");
-        if (nav) nav.click();
-        setTimeout(resolve, 500);
-    });
+function playQueueIndex(index) {
+    const state = (typeof window !== "undefined") ? window.state : null;
+    if (!state || !Array.isArray(state.queue)) return false;
+    if (!Number.isInteger(index) || index < 0 || index >= state.queue.length) return false;
+    if (typeof window.playTrack !== "function") return false;
+
+    const track = state.queue[index];
+    if (!track) return false;
+
+    // Play from the queue with the context that queue actually has. If the
+    // current came from a search, Riff keeps a search queue and forcing "queue"
+    // desyncs its playback context, which is what drops the bridge/Riff here.
+    // Use the real queue context when the live queue is the real one, otherwise
+    // mirror the current context so we never claim the wrong context.
+    const currentContext = typeof state.currentTrackContext === "string" ? state.currentTrackContext : "queue";
+    const context = (currentContext === "search" || currentContext === "quick-search") ? currentContext : "queue";
+
+    const previousIndex = state.queueIndex;
+    state.queueIndex = index;
+    try {
+        window.playTrack(track, state.queue, index, context);
+    } catch (error) {
+        state.queueIndex = previousIndex;
+        return false;
+    }
+    return true;
 }
 
-function findQueueRowByIndex(index) {
-    if (!Number.isFinite(index) || index < 0) return null;
-    const buttons = Array.from(document.querySelectorAll("button,[role='button']"))
-        .filter((element) => /sh-remove|remove from queue/i.test(`${element.className} ${element.getAttribute?.("aria-label") || ""}`));
-    const rows = buttons
-        .map((button) => button.closest("div, li, [role='row']"))
-        .filter(Boolean);
-    return rows[index] || null;
+// Plays a row from the search list currently shown in Riff. Riff's own search
+// row handlers replace the playback queue with the whole result list, so do the
+// same and keep the context at "search".
+function playSearchIndex(index) {
+    const state = (typeof window !== "undefined") ? window.state : null;
+    if (!state) return false;
+    if (!Number.isInteger(index) || index < 0) return false;
+    if (typeof window.playTrack !== "function") return false;
+
+    const quickTracks = readQuickSearchTracks();
+    const tracks = quickTracks || readFullSearchTracks(state);
+    if (!tracks || index >= tracks.length) return false;
+
+    const track = tracks[index];
+    if (!track) return false;
+
+    const list = tracks.map((entry) => Object.assign({}, entry, {
+        exact: true,
+        source: entry.platform || state.platform
+    }));
+    const previousContext = state.currentTrackContext;
+    const previousQueue = state.queue;
+
+    try {
+        if (typeof window.recordSearchTrack === "function") window.recordSearchTrack(track);
+        state.isRadioQueue = false;
+        state.currentTrackContext = "search";
+        if (quickTracks) {
+            if (typeof window.closeQuickSearch === "function") window.closeQuickSearch();
+        } else {
+            state.queue = [...list];
+        }
+        window.playTrack(list[index], list, index, "search");
+    } catch (error) {
+        state.currentTrackContext = previousContext;
+        if (!quickTracks) state.queue = previousQueue;
+        return false;
+    }
+    return true;
+}
+
+// Mirrors Riff's own queue reorder (audio.js, enableTrackSort callback) so the
+// playlist, current index and shuffle plan stay consistent.
+function reorderPlaylist(from, to) {
+    const state = (typeof window !== "undefined") ? window.state : null;
+    if (!state || !Array.isArray(state.queue)) return false;
+
+    const length = state.queue.length;
+    if (!Number.isInteger(from) || !Number.isInteger(to)) return false;
+    if (from < 0 || to < 0 || from >= length || to >= length || from === to) return false;
+
+    const [moved] = state.queue.splice(from, 1);
+    state.queue.splice(to, 0, moved);
+
+    const remap = (index) => {
+        if (index === from) return to;
+        if (from < to && index > from && index <= to) return index - 1;
+        if (from > to && index >= to && index < from) return index + 1;
+        return index;
+    };
+
+    state.queueIndex = remap(state.queueIndex);
+    if (Array.isArray(state.queueHistory)) state.queueHistory = state.queueHistory.map(remap);
+    if (state._shufflePlayedIndices instanceof Set) {
+        state._shufflePlayedIndices = new Set(Array.from(state._shufflePlayedIndices).map(remap));
+    }
+    if (Array.isArray(state._shuffleOrder) && state._shuffleOrder.length > 0) {
+        state._shuffleOrder = state._shuffleOrder.map(remap);
+    }
+
+    if (moved) {
+        if (to <= state.queueIndex) {
+            delete moved._userQueued;
+            delete moved._playNext;
+            delete moved._playNextPriority;
+        } else {
+            let hasUserQueuedAfter = false;
+            for (let i = to + 1; i < state.queue.length; i++) {
+                const entry = state.queue[i];
+                if (entry && (entry._userQueued || entry._playNext || entry._playNextPriority)) {
+                    hasUserQueuedAfter = true;
+                    break;
+                }
+            }
+            const prevTrack = to - 1 > state.queueIndex ? state.queue[to - 1] : null;
+            const prevIsNormal = prevTrack && !prevTrack._userQueued && !prevTrack._playNext && !prevTrack._playNextPriority;
+            if (hasUserQueuedAfter) {
+                moved._userQueued = true;
+            } else if (prevIsNormal) {
+                delete moved._userQueued;
+                delete moved._playNext;
+                delete moved._playNextPriority;
+            }
+        }
+    }
+
+    if (typeof window.renderQueueView === "function") {
+        try { window.renderQueueView(); } catch (error) {}
+    }
+    if (typeof window.refreshQueuePanel === "function") {
+        try { window.refreshQueuePanel(); } catch (error) {}
+    }
+    return true;
+}
+
+function reorderShufflePlan(from, to) {
+    const state = (typeof window !== "undefined") ? window.state : null;
+    if (!state || !state.isShuffle || !Array.isArray(state._shuffleOrder)) return false;
+
+    const order = state._shuffleOrder;
+    const fromPos = order.indexOf(from);
+    const toPos = order.indexOf(to);
+    if (fromPos < 0 || toPos < 0) return false;
+
+    order.splice(fromPos, 1);
+    let insertPos = toPos;
+    if (from !== state.queueIndex) {
+        const currentPos = order.indexOf(state.queueIndex);
+        if (currentPos >= 0 && insertPos <= currentPos) insertPos = currentPos + 1;
+    }
+    insertPos = Math.min(insertPos, order.length);
+    order.splice(insertPos, 0, from);
+
+    const currentPos = order.indexOf(state.queueIndex);
+    if (currentPos >= 0) state._shuffleOrderPos = currentPos;
+
+    if (typeof window.renderQueueView === "function") {
+        try { window.renderQueueView(); } catch (error) {}
+    }
+    if (typeof window.refreshQueuePanel === "function") {
+        try { window.refreshQueuePanel(); } catch (error) {}
+    }
+    return true;
 }
 
 async function applyCommand(command) {
@@ -453,26 +619,26 @@ async function applyCommand(command) {
         switch (command.type) {
             case "queuePlay": {
                 const index = Number(command.value);
-                await ensureQueuePage();
-                const row = findQueueRowByIndex(index);
-                if (row) row.click();
-                await delay(800);
+                if (!Number.isInteger(index) || index < 0) break;
+                playQueueIndex(index);
+                break;
+            }
+            case "searchPlay": {
+                const index = Number(command.value);
+                if (!Number.isInteger(index) || index < 0) break;
+                playSearchIndex(index);
                 break;
             }
             case "queueReorder": {
                 const [from, to] = String(command.value || "").split(":").map(Number);
-                if (Number.isFinite(from) && Number.isFinite(to) && from !== to) {
-                    await ensureQueuePage();
-                    const source = findQueueRowByIndex(from);
-                    const target = findQueueRowByIndex(to);
-                    if (source && target) {
-                        const data = new DataTransfer();
-                        source.dispatchEvent(new DragEvent("dragstart", { dataTransfer: data, bubbles: true, cancelable: true }));
-                        target.dispatchEvent(new DragEvent("dragover", { dataTransfer: data, bubbles: true, cancelable: true }));
-                        target.dispatchEvent(new DragEvent("drop", { dataTransfer: data, bubbles: true, cancelable: true }));
-                        source.dispatchEvent(new DragEvent("dragend", { dataTransfer: data, bubbles: true, cancelable: true }));
-                        await delay(800);
-                    }
+                if (!Number.isInteger(from) || !Number.isInteger(to) || from === to) break;
+                try {
+                    const qstate = (typeof window !== "undefined") ? window.state : null;
+                    const qlen = qstate && Array.isArray(qstate.queue) ? qstate.queue.length : 0;
+                    if (qlen < 2 || from < 0 || to < 0 || from >= qlen || to >= qlen) break;
+                    if (!reorderShufflePlan(from, to)) reorderPlaylist(from, to);
+                } catch (e) {
+                    // ignore invalid reorder
                 }
                 break;
             }
@@ -575,6 +741,22 @@ async function tick() {
     }
 }
 
+function handleVisibilityChange() {
+    if (!document.hidden) void tick();
+}
+
+function handlePageActive() {
+    void tick();
+}
+
+if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("focus", handlePageActive);
+    window.addEventListener("pageshow", handlePageActive);
+}
+
+patchPlaybackPersistence();
+
 const interval = setInterval(tick, POLL_MS);
 tick();
 
@@ -583,5 +765,15 @@ return {
         stopped = true;
         clearInterval(interval);
         port = null;
+        if (typeof document !== "undefined") {
+            if (typeof document.removeEventListener === "function") {
+                document.removeEventListener("visibilitychange", handleVisibilityChange);
+            }
+            if (typeof window.removeEventListener === "function") {
+                window.removeEventListener("focus", handlePageActive);
+                window.removeEventListener("pageshow", handlePageActive);
+            }
+        }
+        if (typeof restorePlaybackPersistence === "function") restorePlaybackPersistence();
     }
 };

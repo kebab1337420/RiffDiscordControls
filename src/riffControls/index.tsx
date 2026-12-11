@@ -9,15 +9,15 @@ import definePlugin, { OptionType, PluginNative } from "@utils/types";
 import { useEffect, useRef, useState } from "@webpack/common";
 import type { ComponentType, CSSProperties } from "react";
 
-import type { RiffCommandType, RiffQueueInfo, RiffState, RiffUpdateInfo } from "./types";
+import type { RiffCommandType, RiffQueueInfo, RiffQueueItem, RiffState, RiffUpdateInfo } from "./types";
 import "./style.css";
 
 const Native = VencordNative.pluginHelpers.RiffControls as PluginNative<typeof import("./native")>;
 
 const STATE_POLL_MS = 150;
-const STALE_AFTER_MS = 5000;
-const VERSION = "1.2.11";
-const BUILD_MARKER = "riff-controls-build-1.2.11";
+const STALE_AFTER_MS = 10000;
+const VERSION = "1.2.18";
+const BUILD_MARKER = "riff-controls-build-1.2.18";
 const UPDATE_CHECK_MS = 30 * 60 * 1000;
 
 const DEFAULT_COLOR = "#8A2BE2";
@@ -139,11 +139,12 @@ function extractQueue(debug: Record<string, unknown> | undefined): RiffQueueInfo
             if (!entry || typeof entry !== "object") continue;
             const item = entry as Record<string, unknown>;
             const title = typeof item.title === "string" ? item.title : "";
-                        const id = typeof item.id === "string" ? item.id : undefined;
-                        if (!title && !id) continue;
-                        items.push({
-                            id,
-                            title: title || "Unknown title",
+            const id = typeof item.id === "string" ? item.id : undefined;
+            if (!title && !id) continue;
+            items.push({
+                queueIndex: typeof item.queueIndex === "number" && Number.isFinite(item.queueIndex) ? item.queueIndex : undefined,
+                id,
+                title: title || "Unknown title",
                 artist: typeof item.artist === "string" ? item.artist : undefined,
                 album: typeof item.album === "string" ? item.album : undefined,
                 thumbnail: typeof item.thumbnail === "string" ? item.thumbnail : undefined,
@@ -162,7 +163,9 @@ function extractQueue(debug: Record<string, unknown> | undefined): RiffQueueInfo
         ? Math.max(0, Math.floor(debug.queueIndex))
         : 0;
 
-    return { items, rows, index };
+    const queueSource = typeof debug?.queueSource === "string" ? debug.queueSource : "queue";
+    const currentContext = typeof debug?.currentContext === "string" ? debug.currentContext : undefined;
+    return { items, rows, index, queueSource, currentContext };
 }
 
 function useRiffState(): { state: RiffState | null; refresh: () => void } {
@@ -193,7 +196,7 @@ function useRiffState(): { state: RiffState | null; refresh: () => void } {
     return { state, refresh };
 }
 
-function sendCommand(type: RiffCommandType, value?: number) {
+function sendCommand(type: RiffCommandType, value?: number | string) {
     const request = Native?.sendCommand?.({ type, value });
     request?.catch(() => { });
 }
@@ -211,7 +214,61 @@ function RiffPanelComponent() {
     const [queueOpen, setQueueOpen] = useState(false);
     const [queueBusy, setQueueBusy] = useState<number | null>(null);
     const [queueMessage, setQueueMessage] = useState<string | null>(null);
+    const [queueDragIndex, setQueueDragIndex] = useState<number | null>(null);
+    const [queueOverIndex, setQueueOverIndex] = useState<number | null>(null);
+    const currentQueueRowRef = useRef<HTMLDivElement | null>(null);
+    const suppressQueueClick = useRef(false);
+    const autoQueueReorderRef = useRef<string | null>(null);
+    const [loopPending, setLoopPending] = useState(false);
+    const [loopError, setLoopError] = useState<string | null>(null);
     const queueInfo = extractQueue(state?.debug);
+        const queueCount = queueInfo.items.length || queueInfo.rows.length;
+        // Show the toggle as soon as the queue exists (index > 0) even if item extraction hasn't populated yet.
+        const queueLabelCount = queueCount > 0 ? queueCount : queueInfo.index + 1;
+
+    const connected = !!state && Date.now() - state.updatedAt < STALE_AFTER_MS;
+    const track = connected ? state!.track : null;
+    const playing = connected ? state!.isPlaying : false;
+    const duration = connected ? state!.duration || 0 : 0;
+    const shuffle = connected ? state!.shuffle : false;
+    const loop = connected ? state!.loop : false;
+    const position = dragPosition ?? (connected ? state!.position || 0 : 0);
+    const loopRef = useRef(loop);
+
+    useEffect(() => {
+        loopRef.current = loop;
+    }, [loop]);
+
+    useEffect(() => {
+        setCoverBroken(false);
+        setDragPosition(null);
+    }, [track?.id, track?.thumbnail]);
+
+    useEffect(() => {
+        if (!queueOpen) {
+            setQueueDragIndex(null);
+            setQueueOverIndex(null);
+            return;
+        }
+        currentQueueRowRef.current?.scrollIntoView({ block: "nearest" });
+    }, [queueOpen, queueInfo.index]);
+
+    useEffect(() => {
+        if (!queueOpen) return;
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key === "Escape") setQueueOpen(false);
+        };
+        window.addEventListener("keydown", onKeyDown);
+        return () => window.removeEventListener("keydown", onKeyDown);
+    }, [queueOpen]);
+
+    // No auto-reorder: reordering the real queue while playing a track the user
+    // just picked (e.g. a random queue track) desyncs Riff's playback context
+    // and drops the bridge connection. The queue panel already shows the real
+    // queue, so reordering is purely manual via drag-and-drop.
+    useEffect(() => {
+        autoQueueReorderRef.current = null;
+    }, [queueOpen, connected]);
 
     useEffect(() => {
         let alive = true;
@@ -258,7 +315,7 @@ function RiffPanelComponent() {
         setQueueBusy(index);
         setQueueMessage(null);
         sendCommand("queuePlay", index);
-        window.setTimeout(() => setQueueBusy(null), 2500);
+        window.setTimeout(() => setQueueBusy(null), 800);
     };
 
     const queueReorder = (from: number, to: number) => {
@@ -266,7 +323,7 @@ function RiffPanelComponent() {
         setQueueBusy(to);
         setQueueMessage(null);
         sendCommand("queueReorder", `${from}:${to}`);
-        window.setTimeout(() => setQueueBusy(null), 3000);
+        window.setTimeout(() => setQueueBusy(null), 800);
     };
 
     const renderUpdateButton = () => {
@@ -294,9 +351,9 @@ function RiffPanelComponent() {
         <button
             className={`vc-riff-queue-toggle vc-riff-queue${queueOpen ? " active" : ""}`}
             type="button"
-            aria-label={queueOpen ? "Hide queue" : `Queue (${queueCount} tracks)`}
-            aria-expanded={queueOpen}
-            title={queueOpen ? "Hide queue" : `Queue (${queueCount} tracks)`}
+            aria-label={queueOpen ? "Hide queue" : `Queue (${queueLabelCount} tracks)`}
+                        aria-expanded={queueOpen}
+                        title={queueOpen ? "Hide queue" : `Queue (${queueLabelCount} tracks)`}
             onClick={() => {
                 setQueueOpen((open) => !open);
                 setQueueMessage(null);
@@ -311,10 +368,32 @@ function RiffPanelComponent() {
     const renderQueuePanel = () => {
         if (!queueOpen) return null;
 
+        // The Riff plugin returns items already in play order (shuffle order when
+        // enabled). Each item keeps its original queue index for play/reorder.
+        const items = queueInfo.items.length
+            ? queueInfo.items.map((item, index) => ({
+                key: `${item.queueIndex ?? index}:${item.id ?? index}`,
+                queueIndex: item.queueIndex ?? index,
+                title: item.title,
+                artist: item.artist
+            }))
+            : queueInfo.rows.map((row, index) => ({
+                key: `row-${index}`,
+                queueIndex: index,
+                title: row,
+                artist: undefined
+            }));
+        if (!items.length) return null;
+
+        const currentIndex = queueInfo.index;
+
         return (
             <div className="vc-riff-queue-panel" role="dialog" aria-label="Queue">
                 <div className="vc-riff-queue-head">
-                    <span className="vc-riff-queue-title">Queue</span>
+                    <div className="vc-riff-queue-heading">
+                        <span className="vc-riff-queue-title">Queue</span>
+                        <span className="vc-riff-queue-count">{items.length}</span>
+                    </div>
                     <button
                         className="vc-riff-queue-close"
                         type="button"
@@ -324,71 +403,73 @@ function RiffPanelComponent() {
                         ×
                     </button>
                 </div>
-                <div className="vc-riff-queue-list">
-                    {queueInfo.items.length ? queueInfo.items.map((item, index) => (
-                        <div
-                            key={item.id ?? index}
-                            className={`vc-riff-queue-row${index === queueInfo.index ? " current" : ""}`}
-                            draggable
-                            title="Click to play, drag to reorder"
-                            onClick={() => queuePlay(index)}
-                            onDragStart={(event) => event.dataTransfer.setData("text/plain", String(index))}
-                            onDragOver={(event) => event.preventDefault()}
-                            onDrop={(event) => {
-                                event.preventDefault();
-                                const from = Number(event.dataTransfer.getData("text/plain"));
-                                if (Number.isFinite(from)) queueReorder(from, index);
-                            }}
-                        >
-                            <span className="vc-riff-queue-index">{index === queueInfo.index ? "▶" : index + 1}</span>
-                            <span className="vc-riff-queue-title">{item.title}</span>
-                            {item.artist ? <span className="vc-riff-queue-artist">{item.artist}</span> : null}
-                        </div>
-                    )) : queueInfo.rows.length ? queueInfo.rows.map((row, index) => (
-                        <div
-                            key={index}
-                            className={`vc-riff-queue-row${index === queueInfo.index ? " current" : ""}`}
-                            draggable
-                            title="Click to play, drag to reorder"
-                            onClick={() => queuePlay(index)}
-                            onDragStart={(event) => event.dataTransfer.setData("text/plain", String(index))}
-                            onDragOver={(event) => event.preventDefault()}
-                            onDrop={(event) => {
-                                event.preventDefault();
-                                const from = Number(event.dataTransfer.getData("text/plain"));
-                                if (Number.isFinite(from)) queueReorder(from, index);
-                            }}
-                        >
-                            <span className="vc-riff-queue-index">{index === queueInfo.index ? "▶" : index + 1}</span>
-                            <span className="vc-riff-queue-title">{row}</span>
-                        </div>
-                    )) : <div className="vc-riff-queue-empty">No queue data</div>}
+                <div className="vc-riff-queue-list" aria-busy={queueBusy != null}>
+                    {items.map((item, index) => {
+                        const current = index === currentIndex;
+                        const dragging = queueDragIndex === item.queueIndex;
+                        const dropTarget = queueOverIndex === item.queueIndex && !dragging;
+                        return (
+                            <div
+                                key={item.key}
+                                ref={current ? currentQueueRowRef : undefined}
+                                className={`vc-riff-queue-row${current ? " current" : ""}${dragging ? " dragging" : ""}${dropTarget ? " drop-target" : ""}`}
+                                draggable
+                                aria-current={current ? "true" : undefined}
+                                title="Click to play, drag to reorder"
+                                onClick={() => {
+                                    if (suppressQueueClick.current) return;
+                                    queuePlay(item.queueIndex);
+                                }}
+                                onDragStart={(event) => {
+                                    suppressQueueClick.current = true;
+                                    event.dataTransfer.effectAllowed = "move";
+                                    event.dataTransfer.setData("text/plain", String(item.queueIndex));
+                                    setQueueDragIndex(item.queueIndex);
+                                }}
+                                onDragEnd={() => {
+                                    setQueueDragIndex(null);
+                                    setQueueOverIndex(null);
+                                    window.setTimeout(() => { suppressQueueClick.current = false; }, 100);
+                                }}
+                                onDragEnter={() => setQueueOverIndex(item.queueIndex)}
+                                onDragOver={(event) => {
+                                    event.preventDefault();
+                                    event.dataTransfer.dropEffect = "move";
+                                }}
+                                onDrop={(event) => {
+                                    event.preventDefault();
+                                    const from = Number(event.dataTransfer.getData("text/plain"));
+                                    setQueueDragIndex(null);
+                                    setQueueOverIndex(null);
+                                    if (Number.isFinite(from) && from !== item.queueIndex) queueReorder(from, item.queueIndex);
+                                }}
+                            >
+                                <span className="vc-riff-queue-grip" aria-hidden="true">
+                                    <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor">
+                                        <circle cx="3" cy="3" r="1.1" />
+                                        <circle cx="7" cy="3" r="1.1" />
+                                        <circle cx="3" cy="7" r="1.1" />
+                                        <circle cx="7" cy="7" r="1.1" />
+                                        <circle cx="3" cy="11" r="1.1" />
+                                        <circle cx="7" cy="11" r="1.1" />
+                                    </svg>
+                                </span>
+                                <span className="vc-riff-queue-index">
+                                    {current
+                                        ? <span className="vc-riff-queue-playing" role="img" aria-label="Playing"><i /><i /><i /></span>
+                                        : index + 1}
+                                </span>
+                                <span className="vc-riff-queue-title">{item.title}</span>
+                                {item.artist ? <span className="vc-riff-queue-artist">{item.artist}</span> : null}
+                            </div>
+                        );
+                    })}
                 </div>
-                {queueBusy != null ? <div className="vc-riff-queue-note">Applying...</div> : null}
-                {queueMessage ? <div className="vc-riff-queue-note">{queueMessage}</div> : null}
+                {queueBusy != null ? <div className="vc-riff-queue-note" role="status">Applying…</div> : null}
+                {queueMessage ? <div className="vc-riff-queue-note" role="status">{queueMessage}</div> : null}
             </div>
         );
     };
-
-    const connected = !!state && Date.now() - state.updatedAt < STALE_AFTER_MS;
-    const track = connected ? state!.track : null;
-    const playing = connected ? state!.isPlaying : false;
-    const duration = connected ? state!.duration || 0 : 0;
-    const shuffle = connected ? state!.shuffle : false;
-    const loop = connected ? state!.loop : false;
-    const position = dragPosition ?? (connected ? state!.position || 0 : 0);
-    const [loopPending, setLoopPending] = useState(false);
-    const [loopError, setLoopError] = useState<string | null>(null);
-    const loopRef = useRef(loop);
-
-    useEffect(() => {
-        loopRef.current = loop;
-    }, [loop]);
-
-    useEffect(() => {
-        setCoverBroken(false);
-        setDragPosition(null);
-    }, [track?.id, track?.thumbnail]);
 
     const toggleLoop = () => {
         if (loopPending) return;
@@ -407,23 +488,53 @@ function RiffPanelComponent() {
     };
 
     if (!connected) {
-        return null;
-    }
+            return (
+                <div className="vc-riff-player vc-riff-disconnected vc-riff-waiting" data-riff-build={BUILD_MARKER}>
+                    <div className="vc-riff-main-row">
+                                            <div className="vc-riff-main">
+                                                <div className="vc-riff-disconnected-head">
+                                                    <span className="vc-riff-status-dot" aria-hidden="true" />
+                                                    <div className="vc-riff-titles">
+                                                        <div className="vc-riff-title">Riff Controls</div>
+                                                        <div className="vc-riff-artist">{state ? "Reconnecting to Riff..." : "Waiting for Riff..."}</div>
+                                </div>
+                                <button
+                                    className="vc-riff-ctl vc-riff-refresh"
+                                    type="button"
+                                    onClick={refresh}
+                                    aria-label="Refresh Riff status"
+                                    title="Refresh"
+                                >
+                                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                        <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                                        <polyline points="21 3 21 9 15 9" />
+                                    </svg>
+                                </button>
+                            </div>
+                            <div className="vc-riff-update-note">
+                                {state ? "Riff stopped responding. Check that it is still running, then refresh." : "Start Riff to enable the player controls."}
+                            </div>
+                            {renderUpdateButton()}
+                            {updateMessage ? <div className="vc-riff-update-note">{updateMessage}</div> : null}
+                        </div>
+                                            </div>
+                                        </div>
+                                    );
+                                }
 
-    if (!track) {
+                                if (!track) {
         const status = "No track loaded in Riff";
         const hint = "Start a track in Riff to use the player controls.";
 
         return (
             <div className="vc-riff-player vc-riff-disconnected" data-riff-build={BUILD_MARKER}>
                 <div className="vc-riff-main-row">
-                    {renderQueueToggle()}
-                    <div className="vc-riff-main">
-                        <div className="vc-riff-disconnected-head">
-                            <span className="vc-riff-status-dot" aria-hidden="true" />
-                            <div className="vc-riff-titles">
-                                <div className="vc-riff-title">Riff Controls</div>
-                                <div className="vc-riff-artist">{status}</div>
+                                    <div className="vc-riff-main">
+                                        <div className="vc-riff-disconnected-head">
+                                            <span className="vc-riff-status-dot" aria-hidden="true" />
+                                            <div className="vc-riff-titles">
+                                                <div className="vc-riff-title">Riff Controls</div>
+                                                <div className="vc-riff-artist">{status}</div>
                             </div>
                             <button
                                 className="vc-riff-ctl vc-riff-refresh"
@@ -442,12 +553,11 @@ function RiffPanelComponent() {
                         {renderUpdateButton()}
                         {updateMessage ? <div className="vc-riff-update-note">{updateMessage}</div> : null}
                     </div>
-                </div>
-                {renderQueuePanel()}
-            </div>
-        );
-    }
-    const commitSeek = () => {
+                                    </div>
+                                </div>
+                            );
+                        }
+                        const commitSeek = () => {
         if (dragPosition == null) return;
         sendCommand("seek", dragPosition);
         setDragPosition(null);
@@ -460,9 +570,9 @@ function RiffPanelComponent() {
     return (
         <div className="vc-riff-player" data-riff-build={BUILD_MARKER}>
             <div className="vc-riff-main-row">
-                {renderQueueToggle()}
-                <div className="vc-riff-main">
-                    <div className="vc-riff-info">
+                            {queueCount > 0 || queueInfo.index > 0 ? renderQueueToggle() : null}
+                            <div className="vc-riff-main">
+                                <div className="vc-riff-info">
                         {track.thumbnail && !coverBroken ? (
                             <img
                                 className="vc-riff-cover"
@@ -610,13 +720,14 @@ interface PanelWrapperProps {
 
 function PanelWrapper({ VencordOriginal, SpotifyOriginal, ...props }: PanelWrapperProps) {
     const Original = VencordOriginal;
+    const SafeOriginal = ErrorBoundary.wrap(Original, { noop: true });
 
     return (
         <>
             <RiffPanel />
             {SpotifyOriginal
-                ? <Original {...props} VencordOriginal={SpotifyOriginal} />
-                : <Original {...props} />}
+                ? <SafeOriginal {...props} VencordOriginal={SpotifyOriginal} />
+                : <SafeOriginal {...props} />}
         </>
     );
 }

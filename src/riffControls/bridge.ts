@@ -4,6 +4,9 @@
  */
 
 import { createServer, type Server, type ServerResponse } from "http";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 
 import type { RiffCommand, RiffCommandType, RiffState, RiffTrack } from "./types";
 
@@ -13,8 +16,10 @@ const SERVICE_NAME = "riff-controls";
 export const AUTH_TOKEN = "riff-controls-5f3c9a7e2d8b41a69c0e4f7d2b8a1c3e";
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_PENDING_COMMANDS = 25;
+const COMMAND_TTL_MS = 60 * 1000;
+const PERSIST_FILE = join(tmpdir(), "riff-controls-pending.json");
 const MAX_DURATION = 24 * 60 * 60;
-const COMMAND_TYPES = new Set<RiffCommandType>(["playpause", "play", "pause", "next", "prev", "seek", "volume", "shuffle", "loop", "queuePlay", "queueReorder"]);
+const COMMAND_TYPES = new Set<RiffCommandType>(["playpause", "play", "pause", "next", "prev", "seek", "volume", "shuffle", "loop", "queuePlay", "queueReorder", "searchPlay"]);
 
 const EMPTY_STATE: RiffState = {
     track: null,
@@ -28,7 +33,14 @@ const EMPTY_STATE: RiffState = {
 };
 
 let currentState: RiffState = { ...EMPTY_STATE };
-let pendingCommands: RiffCommand[] = [];
+let lastPushAt = 0;
+
+interface PendingCommand {
+    command: RiffCommand;
+    queuedAt: number;
+}
+
+let pendingCommands: PendingCommand[] = [];
 let server: Server | null = null;
 let boundPort: number | null = null;
 
@@ -88,10 +100,53 @@ function sanitizeCommand(input: unknown): RiffCommand | null {
     return command;
 }
 
+function pruneStaleCommands(now = Date.now()): void {
+    if (pendingCommands.length === 0) return;
+    const alive = pendingCommands.filter(entry => now - entry.queuedAt <= COMMAND_TTL_MS);
+    if (alive.length !== pendingCommands.length) {
+        pendingCommands = alive;
+        persistPending();
+    }
+}
+
+function persistPending(): void {
+    try {
+        const payload = JSON.stringify(
+            pendingCommands.map(entry => ({ command: entry.command, queuedAt: entry.queuedAt }))
+        );
+        const tmp = `${PERSIST_FILE}.tmp`;
+        writeFileSync(tmp, payload, "utf8");
+        renameSync(tmp, PERSIST_FILE);
+    } catch {
+        // Persistence is best-effort; the bridge still works in memory.
+    }
+}
+
+function loadPending(): void {
+    try {
+        if (!existsSync(PERSIST_FILE)) return;
+        const parsed = JSON.parse(readFileSync(PERSIST_FILE, "utf8")) as Array<{ command?: unknown; queuedAt?: unknown }>;
+        if (!Array.isArray(parsed)) return;
+        const now = Date.now();
+        pendingCommands = parsed
+            .map(entry => {
+                const command = sanitizeCommand(entry?.command);
+                if (!command) return null;
+                const queuedAt = typeof entry?.queuedAt === "number" && Number.isFinite(entry.queuedAt) ? entry.queuedAt : now;
+                return { command, queuedAt };
+            })
+            .filter((entry): entry is PendingCommand => entry !== null)
+            .filter(entry => now - entry.queuedAt <= COMMAND_TTL_MS)
+            .slice(-MAX_PENDING_COMMANDS);
+    } catch {
+        pendingCommands = [];
+    }
+}
+
 function setCors(res: ServerResponse) {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-riff-controls-token");
     res.setHeader("Access-Control-Allow-Private-Network", "true");
     res.setHeader("Access-Control-Max-Age", "86400");
 }
@@ -143,12 +198,22 @@ async function handleRequest(req: import("http").IncomingMessage, res: ServerRes
 
     try {
         if (req.method === "GET" && path === "/riff/status") {
-            return sendJson(res, 200, { ok: true, service: SERVICE_NAME, port: boundPort, state: currentState });
+            pruneStaleCommands();
+            return sendJson(res, 200, {
+                ok: true,
+                service: SERVICE_NAME,
+                port: boundPort,
+                state: currentState,
+                lastPushAt,
+                pendingCount: pendingCommands.length
+            });
         }
 
         if (req.method === "GET" && path === "/riff/commands") {
-            const commands = pendingCommands;
+            pruneStaleCommands();
+            const commands = pendingCommands.map(entry => entry.command);
             pendingCommands = [];
+            persistPending();
             return sendJson(res, 200, { ok: true, commands });
         }
 
@@ -162,6 +227,7 @@ async function handleRequest(req: import("http").IncomingMessage, res: ServerRes
             }
 
             currentState = sanitizeState(body);
+            lastPushAt = currentState.updatedAt;
             return sendJson(res, 200, { ok: true });
         }
 
@@ -200,6 +266,7 @@ export async function startBridge(preferredPort = DEFAULT_PORT): Promise<number 
         try {
             server = await listen(port);
             boundPort = port;
+            loadPending();
             console.log("[RiffControls] Bridge listening on 127.0.0.1:" + port);
             return port;
         } catch (error) {
@@ -224,6 +291,7 @@ export function stopBridge() {
     server = null;
     boundPort = null;
     currentState = { ...EMPTY_STATE };
+    lastPushAt = 0;
     pendingCommands = [];
 }
 
@@ -235,10 +303,12 @@ export function pushCommand(input: RiffCommand): boolean {
     const command = sanitizeCommand(input);
     if (!command) return false;
 
-    pendingCommands.push(command);
+    pruneStaleCommands();
+    pendingCommands.push({ command, queuedAt: Date.now() });
     if (pendingCommands.length > MAX_PENDING_COMMANDS) {
         pendingCommands = pendingCommands.slice(-MAX_PENDING_COMMANDS);
     }
+    persistPending();
 
     return true;
 }
