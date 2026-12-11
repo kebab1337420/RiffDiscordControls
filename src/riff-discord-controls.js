@@ -1,7 +1,7 @@
 /**
  * @name Discord Controls
  * @author kebab1337420
- * @version 1.2.18
+ * @version 1.2.19
  * @description Lets the Vencord RiffControls plugin read Riff's playback state and control it from Discord.
  */
 const SERVICE = "riff-controls";
@@ -718,17 +718,52 @@ async function applyCommand(command) {
     }
 }
 
+const executedCommandKeys = new Set();
+
+function commandKey(command) {
+    if (command && typeof command.id === "string" && command.id) return `id:${command.id}`;
+    return null;
+}
+
 async function pullCommands() {
-    if (!port) return;
-    const data = await requestJson(`http://127.0.0.1:${port}/riff/commands`, { method: "GET" }, 700);
-    if (!data) {
-        port = null;
-        return;
-    }
-    if (Array.isArray(data.commands) && data.commands.length) {
-        for (const command of data.commands) {
-            await applyCommand(command);
+    if (stopped) return;
+
+    // Pull from every bridge, not just the one this client last talked to.
+    // If the panel's bridge moved ports (or a stale bridge is still listening),
+    // the command still reaches Riff. The bridge assigns an id so the same
+    // command can't be executed twice when it exists on more than one port.
+    const ports = new Set();
+    if (port) ports.add(port);
+    for (let i = 0; i < PORT_ATTEMPTS; i++) ports.add(START_PORT + i);
+
+    const batches = await Promise.all(Array.from(ports).map(async candidate => {
+        const data = await requestJson(`http://127.0.0.1:${candidate}/riff/commands`, { method: "GET" }, 500);
+        if (!data || data.service !== SERVICE || !Array.isArray(data.commands)) return [];
+        return data.commands;
+    }));
+
+    const commands = [];
+    for (const batch of batches) {
+        for (const command of batch) {
+            if (!command || typeof command.type !== "string") continue;
+            const key = commandKey(command);
+            if (key !== null) {
+                if (executedCommandKeys.has(key)) continue;
+                executedCommandKeys.add(key);
+            }
+            commands.push(command);
         }
+    }
+
+    if (executedCommandKeys.size > 1000) {
+        for (const key of Array.from(executedCommandKeys)) {
+            if (executedCommandKeys.size <= 500) break;
+            executedCommandKeys.delete(key);
+        }
+    }
+
+    if (commands.length) {
+        for (const command of commands) await applyCommand(command);
         await pushState();
     }
 }

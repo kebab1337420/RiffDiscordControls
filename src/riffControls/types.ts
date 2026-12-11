@@ -60,4 +60,6 @@ export interface RiffUpdateInfo {
 export interface RiffCommand {
     type: RiffCommandType;
     value?: number | string;
+    /** Set by the bridge when the command is queued; clients can use it to de-duplicate. */
+    id?: string;
 }

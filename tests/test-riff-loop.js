@@ -75,7 +75,7 @@ function createEnvironment(options) {
             return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true }) });
         }
         if (u.endsWith("/riff/commands")) {
-            return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, commands: queue.splice(0, queue.length) }) });
+            return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, service: "riff-controls", commands: queue.splice(0, queue.length) }) });
         }
         return Promise.resolve({ ok: false, json: () => Promise.resolve(null) });
     };

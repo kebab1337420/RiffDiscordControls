@@ -16,8 +16,8 @@ const Native = VencordNative.pluginHelpers.RiffControls as PluginNative<typeof i
 
 const STATE_POLL_MS = 150;
 const STALE_AFTER_MS = 10000;
-const VERSION = "1.2.18";
-const BUILD_MARKER = "riff-controls-build-1.2.18";
+const VERSION = "1.2.19";
+const BUILD_MARKER = "riff-controls-build-1.2.19";
 const UPDATE_CHECK_MS = 30 * 60 * 1000;
 
 const DEFAULT_COLOR = "#8A2BE2";

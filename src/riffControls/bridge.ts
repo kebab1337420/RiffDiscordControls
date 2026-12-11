@@ -3,8 +3,18 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { randomUUID } from "crypto";
 import { createServer, type Server, type ServerResponse } from "http";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "fs";
+import {
+  existsSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+  openSync,
+  closeSync,
+  unlinkSync,
+  statSync,
+} from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -17,298 +27,402 @@ export const AUTH_TOKEN = "riff-controls-5f3c9a7e2d8b41a69c0e4f7d2b8a1c3e";
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_PENDING_COMMANDS = 25;
 const COMMAND_TTL_MS = 60 * 1000;
-const PERSIST_FILE = join(tmpdir(), "riff-controls-pending.json");
+const PERSIST_FILE = join(tmpdir(), "riff-controls-pending-v2.json");
 const MAX_DURATION = 24 * 60 * 60;
-const COMMAND_TYPES = new Set<RiffCommandType>(["playpause", "play", "pause", "next", "prev", "seek", "volume", "shuffle", "loop", "queuePlay", "queueReorder", "searchPlay"]);
+const COMMAND_TYPES = new Set<RiffCommandType>([
+  "playpause",
+  "play",
+  "pause",
+  "next",
+  "prev",
+  "seek",
+  "volume",
+  "shuffle",
+  "loop",
+  "queuePlay",
+  "queueReorder",
+  "searchPlay",
+]);
 
 const EMPTY_STATE: RiffState = {
-    track: null,
-    isPlaying: false,
-    position: 0,
-    duration: 0,
-    volume: 1,
-    shuffle: false,
-    loop: false,
-    updatedAt: 0
+  track: null,
+  isPlaying: false,
+  position: 0,
+  duration: 0,
+  volume: 1,
+  shuffle: false,
+  loop: false,
+  updatedAt: 0,
 };
 
 let currentState: RiffState = { ...EMPTY_STATE };
 let lastPushAt = 0;
 
-interface PendingCommand {
-    command: RiffCommand;
-    queuedAt: number;
+interface StoredCommand {
+  id: string;
+  command: RiffCommand;
+  queuedAt: number;
 }
 
-let pendingCommands: PendingCommand[] = [];
+const LOCK_FILE = `${PERSIST_FILE}.lock`;
+const LOCK_TIMEOUT_MS = 3000;
+const LOCK_STALE_MS = 5000;
+const LOCK_WAIT = new Int32Array(new SharedArrayBuffer(4));
+
 let server: Server | null = null;
 let boundPort: number | null = null;
 
 function toNumber(value: unknown, max = MAX_DURATION): number {
-    const n = typeof value === "number" ? value : Number(value);
-    return Number.isFinite(n) ? Math.min(Math.max(n, 0), max) : 0;
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) ? Math.min(Math.max(n, 0), max) : 0;
 }
 
 function toText(value: unknown, max = 512): string | undefined {
-    if (typeof value !== "string") return undefined;
-    const text = value.trim();
-    return text ? text.slice(0, max) : undefined;
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  return text ? text.slice(0, max) : undefined;
 }
 
 function sanitizeTrack(input: unknown): RiffTrack | null {
-    if (!input || typeof input !== "object") return null;
-    const track = input as Record<string, unknown>;
-    const title = toText(track.title, 300);
-    if (!title) return null;
+  if (!input || typeof input !== "object") return null;
+  const track = input as Record<string, unknown>;
+  const title = toText(track.title, 300);
+  if (!title) return null;
 
-    return {
-        id: toText(track.id, 100),
-        title,
-        artist: toText(track.artist, 300),
-        album: toText(track.album, 300),
-        thumbnail: toText(track.thumbnail, 2048),
-        url: toText(track.url, 2048),
-        platform: toText(track.platform, 50)
-    };
+  return {
+    id: toText(track.id, 100),
+    title,
+    artist: toText(track.artist, 300),
+    album: toText(track.album, 300),
+    thumbnail: toText(track.thumbnail, 2048),
+    url: toText(track.url, 2048),
+    platform: toText(track.platform, 50),
+  };
 }
 
 function sanitizeState(input: unknown): RiffState {
-    const state = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
-    return {
-        track: sanitizeTrack(state.track),
-        isPlaying: !!state.isPlaying,
-        position: toNumber(state.position),
-        duration: toNumber(state.duration),
-        volume: toNumber(state.volume, 1),
-        shuffle: !!state.shuffle,
-        loop: !!state.loop,
-        debug: state.debug && typeof state.debug === "object" ? (state.debug as Record<string, unknown>) : undefined,
-        updatedAt: Date.now()
-    };
+  const state = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
+  return {
+    track: sanitizeTrack(state.track),
+    isPlaying: !!state.isPlaying,
+    position: toNumber(state.position),
+    duration: toNumber(state.duration),
+    volume: toNumber(state.volume, 1),
+    shuffle: !!state.shuffle,
+    loop: !!state.loop,
+    debug:
+      state.debug && typeof state.debug === "object"
+        ? (state.debug as Record<string, unknown>)
+        : undefined,
+    updatedAt: Date.now(),
+  };
 }
 
 function sanitizeCommand(input: unknown): RiffCommand | null {
-    if (!input || typeof input !== "object") return null;
-    const raw = input as Record<string, unknown>;
-    const type = toText(raw.type, 20) as RiffCommandType | undefined;
-    if (!type || !COMMAND_TYPES.has(type)) return null;
+  if (!input || typeof input !== "object") return null;
+  const raw = input as Record<string, unknown>;
+  const type = toText(raw.type, 20) as RiffCommandType | undefined;
+  if (!type || !COMMAND_TYPES.has(type)) return null;
 
-    const command: RiffCommand = { type };
-    if (typeof raw.value === "number" && Number.isFinite(raw.value)) command.value = raw.value;
-    else if (typeof raw.value === "string") command.value = raw.value.slice(0, 100);
+  const command: RiffCommand = { type };
+  if (typeof raw.value === "number" && Number.isFinite(raw.value)) command.value = raw.value;
+  else if (typeof raw.value === "string") command.value = raw.value.slice(0, 100);
 
-    return command;
+  return command;
 }
 
-function pruneStaleCommands(now = Date.now()): void {
-    if (pendingCommands.length === 0) return;
-    const alive = pendingCommands.filter(entry => now - entry.queuedAt <= COMMAND_TTL_MS);
-    if (alive.length !== pendingCommands.length) {
-        pendingCommands = alive;
-        persistPending();
-    }
+function newCommandId(): string {
+  try {
+    return randomUUID();
+  } catch {
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  }
 }
 
-function persistPending(): void {
+function readStoredCommands(): StoredCommand[] {
+  try {
+    if (!existsSync(PERSIST_FILE)) return [];
+    const parsed = JSON.parse(readFileSync(PERSIST_FILE, "utf8")) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const now = Date.now();
+    return parsed
+      .map((entry) => {
+        if (!entry || typeof entry !== "object") return null;
+        const record = entry as Record<string, unknown>;
+        const command = sanitizeCommand(record.command);
+        if (!command) return null;
+        const id =
+          typeof record.id === "string" && record.id ? record.id.slice(0, 100) : newCommandId();
+        const queuedAt =
+          typeof record.queuedAt === "number" && Number.isFinite(record.queuedAt)
+            ? record.queuedAt
+            : now;
+        return { id, command, queuedAt };
+      })
+      .filter((entry): entry is StoredCommand => entry !== null)
+      .filter((entry) => now - entry.queuedAt <= COMMAND_TTL_MS);
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredCommands(commands: StoredCommand[]): void {
+  const tmp = `${PERSIST_FILE}.tmp`;
+  writeFileSync(tmp, JSON.stringify(commands), "utf8");
+  renameSync(tmp, PERSIST_FILE);
+}
+
+function acquireQueueLock(): number | null {
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  while (Date.now() < deadline) {
     try {
-        const payload = JSON.stringify(
-            pendingCommands.map(entry => ({ command: entry.command, queuedAt: entry.queuedAt }))
-        );
-        const tmp = `${PERSIST_FILE}.tmp`;
-        writeFileSync(tmp, payload, "utf8");
-        renameSync(tmp, PERSIST_FILE);
-    } catch {
-        // Persistence is best-effort; the bridge still works in memory.
+      const lock = openSync(LOCK_FILE, "wx");
+      try {
+        writeFileSync(LOCK_FILE, String(process.pid), "utf8");
+      } catch {
+        // The lock itself is enough; the PID is only a staleness hint.
+      }
+      return lock;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") return null;
+
+      try {
+        if (Date.now() - statSync(LOCK_FILE).mtimeMs > LOCK_STALE_MS) {
+          unlinkSync(LOCK_FILE);
+          continue;
+        }
+      } catch {
+        // The lock disappeared between the failed open and the stat; retry.
+      }
+      Atomics.wait(LOCK_WAIT, 0, 0, 10);
     }
+  }
+  return null;
 }
 
-function loadPending(): void {
-    try {
-        if (!existsSync(PERSIST_FILE)) return;
-        const parsed = JSON.parse(readFileSync(PERSIST_FILE, "utf8")) as Array<{ command?: unknown; queuedAt?: unknown }>;
-        if (!Array.isArray(parsed)) return;
-        const now = Date.now();
-        pendingCommands = parsed
-            .map(entry => {
-                const command = sanitizeCommand(entry?.command);
-                if (!command) return null;
-                const queuedAt = typeof entry?.queuedAt === "number" && Number.isFinite(entry.queuedAt) ? entry.queuedAt : now;
-                return { command, queuedAt };
-            })
-            .filter((entry): entry is PendingCommand => entry !== null)
-            .filter(entry => now - entry.queuedAt <= COMMAND_TTL_MS)
-            .slice(-MAX_PENDING_COMMANDS);
-    } catch {
-        pendingCommands = [];
-    }
+function releaseQueueLock(lock: number | null): void {
+  if (lock === null) return;
+  try {
+    closeSync(lock);
+  } catch {
+    /* ignore */
+  }
+  try {
+    unlinkSync(LOCK_FILE);
+  } catch {
+    /* ignore */
+  }
+}
+
+function mutateQueue<T>(
+  mutator: (commands: StoredCommand[]) => { commands: StoredCommand[]; result: T },
+): T | null {
+  const lock = acquireQueueLock();
+  if (lock === null) return null;
+  try {
+    const next = mutator(readStoredCommands());
+    writeStoredCommands(next.commands);
+    return next.result;
+  } catch {
+    return null;
+  } finally {
+    releaseQueueLock(lock);
+  }
+}
+
+function pendingCommandCount(): number {
+  try {
+    return readStoredCommands().length;
+  } catch {
+    return 0;
+  }
+}
+
+function drainCommands(): RiffCommand[] {
+  const result = mutateQueue((commands) => ({
+    commands: [],
+    result: commands.map((entry) => ({ ...entry.command, id: entry.id })),
+  }));
+  return Array.isArray(result) ? result : [];
 }
 
 function setCors(res: ServerResponse) {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-riff-controls-token");
-    res.setHeader("Access-Control-Allow-Private-Network", "true");
-    res.setHeader("Access-Control-Max-Age", "86400");
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-riff-controls-token");
+  res.setHeader("Access-Control-Allow-Private-Network", "true");
+  res.setHeader("Access-Control-Max-Age", "86400");
 }
 
 function sendJson(res: ServerResponse, status: number, data: unknown) {
-    const body = JSON.stringify(data);
-    setCors(res);
-    res.writeHead(status, {
-        "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": "no-store",
-        "Content-Length": Buffer.byteLength(body)
-    });
-    res.end(body);
+  const body = JSON.stringify(data);
+  setCors(res);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Length": Buffer.byteLength(body),
+  });
+  res.end(body);
 }
 
 function readBody(req: import("http").IncomingMessage): Promise<string> {
-    return new Promise((resolve, reject) => {
-        const chunks: Buffer[] = [];
-        let size = 0;
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let tooLarge = false;
 
-        req.on("data", (chunk: Buffer) => {
-            size += chunk.length;
-            if (size > MAX_BODY_BYTES) {
-                reject(new Error("Request body too large"));
-                req.destroy();
-                return;
-            }
-            chunks.push(chunk);
-        });
-        req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-        req.on("error", reject);
+    req.on("data", (chunk: Buffer) => {
+      if (tooLarge) return;
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        tooLarge = true;
+        const error = new Error("Request body too large") as Error & { statusCode?: number };
+        error.statusCode = 413;
+        reject(error);
+        // Drain the rest so the client can read the response instead of
+        // seeing a socket reset.
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
     });
+    req.on("end", () => {
+      if (!tooLarge) resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    req.on("error", reject);
+  });
 }
 
 async function handleRequest(req: import("http").IncomingMessage, res: ServerResponse) {
-    setCors(res);
+  setCors(res);
 
-    if (req.method === "OPTIONS") {
-        res.writeHead(204);
-        res.end();
-        return;
+  if (req.method === "OPTIONS") {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (req.headers["x-riff-controls-token"] !== AUTH_TOKEN) {
+    return sendJson(res, 401, { ok: false, error: "Unauthorized" });
+  }
+
+  const path = (req.url ?? "").split("?")[0];
+
+  try {
+    if (req.method === "GET" && path === "/riff/status") {
+      return sendJson(res, 200, {
+        ok: true,
+        service: SERVICE_NAME,
+        port: boundPort,
+        state: currentState,
+        lastPushAt,
+        pendingCount: pendingCommandCount(),
+      });
     }
 
-    if (req.headers["x-riff-controls-token"] !== AUTH_TOKEN) {
-        return sendJson(res, 401, { ok: false, error: "Unauthorized" });
+    if (req.method === "GET" && path === "/riff/commands") {
+      const commands = drainCommands();
+      return sendJson(res, 200, { ok: true, service: SERVICE_NAME, commands });
     }
 
-    const path = (req.url ?? "").split("?")[0];
+    if (req.method === "POST" && path === "/riff/state") {
+      const raw = await readBody(req);
+      let body: unknown;
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        return sendJson(res, 400, { ok: false, error: "Invalid JSON" });
+      }
 
-    try {
-        if (req.method === "GET" && path === "/riff/status") {
-            pruneStaleCommands();
-            return sendJson(res, 200, {
-                ok: true,
-                service: SERVICE_NAME,
-                port: boundPort,
-                state: currentState,
-                lastPushAt,
-                pendingCount: pendingCommands.length
-            });
-        }
-
-        if (req.method === "GET" && path === "/riff/commands") {
-            pruneStaleCommands();
-            const commands = pendingCommands.map(entry => entry.command);
-            pendingCommands = [];
-            persistPending();
-            return sendJson(res, 200, { ok: true, commands });
-        }
-
-        if (req.method === "POST" && path === "/riff/state") {
-            const raw = await readBody(req);
-            let body: unknown;
-            try {
-                body = JSON.parse(raw);
-            } catch {
-                return sendJson(res, 400, { ok: false, error: "Invalid JSON" });
-            }
-
-            currentState = sanitizeState(body);
-            lastPushAt = currentState.updatedAt;
-            return sendJson(res, 200, { ok: true });
-        }
-
-        return sendJson(res, 404, { ok: false, error: "Not found" });
-    } catch {
-        if (!res.headersSent) return sendJson(res, 400, { ok: false, error: "Bad request" });
-        res.end();
+      currentState = sanitizeState(body);
+      lastPushAt = currentState.updatedAt;
+      return sendJson(res, 200, { ok: true, service: SERVICE_NAME });
     }
+
+    return sendJson(res, 404, { ok: false, error: "Not found" });
+  } catch (error) {
+    if (!res.headersSent) {
+      const status = (error as { statusCode?: number }).statusCode === 413 ? 413 : 400;
+      return sendJson(res, status, {
+        ok: false,
+        error: status === 413 ? "Payload too large" : "Bad request",
+      });
+    }
+    res.end();
+  }
 }
 
 function listen(port: number): Promise<Server> {
-    return new Promise((resolve, reject) => {
-        const candidate = createServer((req, res) => void handleRequest(req, res));
+  return new Promise((resolve, reject) => {
+    const candidate = createServer((req, res) => void handleRequest(req, res));
 
-        const onError = (error: Error) => {
-            candidate.close();
-            reject(error);
-        };
+    const onError = (error: Error) => {
+      candidate.close();
+      reject(error);
+    };
 
-        candidate.once("error", onError);
-        candidate.listen(port, "127.0.0.1", () => {
-            candidate.off("error", onError);
-            candidate.on("error", error => console.error("[RiffControls] Bridge error:", error));
-            resolve(candidate);
-        });
+    candidate.once("error", onError);
+    candidate.listen(port, "127.0.0.1", () => {
+      candidate.off("error", onError);
+      candidate.on("error", (error) => console.error("[RiffControls] Bridge error:", error));
+      resolve(candidate);
     });
+  });
 }
 
 export async function startBridge(preferredPort = DEFAULT_PORT): Promise<number | null> {
-    if (server) return boundPort;
+  if (server) return boundPort;
 
-    const start = Math.min(Math.max(Math.trunc(preferredPort) || DEFAULT_PORT, 1024), 65000);
+  const start = Math.min(Math.max(Math.trunc(preferredPort) || DEFAULT_PORT, 1024), 65000);
 
-    for (let i = 0; i < PORT_ATTEMPTS; i++) {
-        const port = start + i;
-        try {
-            server = await listen(port);
-            boundPort = port;
-            loadPending();
-            console.log("[RiffControls] Bridge listening on 127.0.0.1:" + port);
-            return port;
-        } catch (error) {
-            if (i === PORT_ATTEMPTS - 1) console.error("[RiffControls] Could not start bridge:", error);
-        }
+  for (let i = 0; i < PORT_ATTEMPTS; i++) {
+    const port = start + i;
+    try {
+      server = await listen(port);
+      boundPort = port;
+      console.log("[RiffControls] Bridge listening on 127.0.0.1:" + port);
+      return port;
+    } catch (error) {
+      if (i === PORT_ATTEMPTS - 1) console.error("[RiffControls] Could not start bridge:", error);
     }
+  }
 
-    server = null;
-    boundPort = null;
-    return null;
+  server = null;
+  boundPort = null;
+  return null;
 }
 
 export function stopBridge() {
-    if (server) {
-        try {
-            server.close();
-        } catch (error) {
-            console.error("[RiffControls] Failed to close bridge:", error);
-        }
+  if (server) {
+    try {
+      server.close();
+    } catch (error) {
+      console.error("[RiffControls] Failed to close bridge:", error);
     }
+  }
 
-    server = null;
-    boundPort = null;
-    currentState = { ...EMPTY_STATE };
-    lastPushAt = 0;
-    pendingCommands = [];
+  server = null;
+  boundPort = null;
+  currentState = { ...EMPTY_STATE };
+  lastPushAt = 0;
+  // The command queue lives in a shared file so a bridge on another port
+  // (or a restarting instance) can still deliver commands. Do not clear it.
 }
 
 export function getBridgeState(): RiffState {
-    return currentState;
+  return currentState;
 }
 
 export function pushCommand(input: RiffCommand): boolean {
-    const command = sanitizeCommand(input);
-    if (!command) return false;
+  const command = sanitizeCommand(input);
+  if (!command) return false;
 
-    pruneStaleCommands();
-    pendingCommands.push({ command, queuedAt: Date.now() });
-    if (pendingCommands.length > MAX_PENDING_COMMANDS) {
-        pendingCommands = pendingCommands.slice(-MAX_PENDING_COMMANDS);
-    }
-    persistPending();
+  const id = newCommandId();
+  const result = mutateQueue((commands) => ({
+    commands: [...commands, { id, command, queuedAt: Date.now() }].slice(-MAX_PENDING_COMMANDS),
+    result: true,
+  }));
 
-    return true;
+  return result === true;
 }
