@@ -7,18 +7,19 @@ import ErrorBoundary from "@components/ErrorBoundary";
 import { definePluginSettings } from "@api/Settings";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
 import { useEffect, useRef, useState } from "@webpack/common";
-import type { ComponentType, CSSProperties } from "react";
+import type { ComponentType } from "react";
 
 import type { RiffCommandType, RiffQueueInfo, RiffQueueItem, RiffState, RiffUpdateInfo } from "./types";
 import "./style.css";
 
 const Native = VencordNative.pluginHelpers.RiffControls as PluginNative<typeof import("./native")>;
 
-const STATE_POLL_MS = 150;
+const STATE_POLL_MS = 50;
 const STALE_AFTER_MS = 10000;
-const VERSION = "1.2.19";
-const BUILD_MARKER = "riff-controls-build-1.2.19";
+const VERSION = "1.3.0";
+const BUILD_MARKER = "riff-controls-build-1.3.0";
 const UPDATE_CHECK_MS = 30 * 60 * 1000;
+const LOOP_PENDING_MS = 1800;
 
 const DEFAULT_COLOR = "#8A2BE2";
 const PRESET_COLORS = ["#8A2BE2", "#E74C3C", "#2ECC71", "#3498DB", "#F39C12", "#E91E63", "#00BCD4", "#FFFFFF"];
@@ -131,6 +132,17 @@ function formatTime(seconds: number) {
         : `${m}:${String(s).padStart(2, "0")}`;
 }
 
+function paintProgress(value: number, duration: number, input: HTMLInputElement | null, time: HTMLSpanElement | null) {
+    if (!input) return;
+    const clamped = Math.max(0, Math.min(duration, value));
+    input.value = clamped.toFixed(2);
+    input.style.setProperty("--vc-riff-progress", `${duration > 0 ? (clamped / duration) * 100 : 0}%`);
+    if (time) {
+        const text = formatTime(clamped);
+        if (time.textContent !== text) time.textContent = text;
+    }
+}
+
 function extractQueue(debug: Record<string, unknown> | undefined): RiffQueueInfo {
     const items: RiffQueueItem[] = [];
     const rawItems = debug?.queueItems;
@@ -159,9 +171,11 @@ function extractQueue(debug: Record<string, unknown> | undefined): RiffQueueInfo
         ? debug.queueRows.filter((row): row is string => typeof row === "string")
         : [];
 
+    // -1 means "the current track is not in the visible queue" (search/radio
+    // context). Do not clamp it to 0 or the panel highlights an unrelated row.
     const index = typeof debug?.queueIndex === "number" && Number.isFinite(debug.queueIndex)
-        ? Math.max(0, Math.floor(debug.queueIndex))
-        : 0;
+        ? Math.floor(debug.queueIndex)
+        : -1;
 
     const queueSource = typeof debug?.queueSource === "string" ? debug.queueSource : "queue";
     const currentContext = typeof debug?.currentContext === "string" ? debug.currentContext : undefined;
@@ -196,8 +210,8 @@ function useRiffState(): { state: RiffState | null; refresh: () => void } {
     return { state, refresh };
 }
 
-function sendCommand(type: RiffCommandType, value?: number | string) {
-    const request = Native?.sendCommand?.({ type, value });
+function sendCommand(type: RiffCommandType, value?: number | string, consumerId?: string) {
+    const request = Native?.sendCommand?.({ type, value }, consumerId);
     request?.catch(() => { });
 }
 
@@ -219,10 +233,22 @@ function RiffPanelComponent() {
     const currentQueueRowRef = useRef<HTMLDivElement | null>(null);
     const suppressQueueClick = useRef(false);
     const autoQueueReorderRef = useRef<string | null>(null);
+    const queueTimerRef = useRef<number | null>(null);
+    const loopTimerRef = useRef<number | null>(null);
     const [loopPending, setLoopPending] = useState(false);
+    const [optimistic, setOptimistic] = useState<{ patch: { playing?: boolean; shuffle?: boolean; loop?: boolean } } | null>(null);
+    const optimisticTimerRef = useRef<number | null>(null);
+    const loopBeforeRef = useRef<boolean | null>(null);
+    const loopPendingRef = useRef(false);
     const [loopError, setLoopError] = useState<string | null>(null);
-    const queueInfo = extractQueue(state?.debug);
-        const queueCount = queueInfo.items.length || queueInfo.rows.length;
+        const [navPending, setNavPending] = useState(false);
+        const navTimerRef = useRef<number | null>(null);
+        const fullQueueRef = useRef<RiffQueueInfo | null>(null);
+        const debug = state?.debug;
+        const hasFullQueue = !!debug && debug.queueFull === true && Array.isArray(debug.queueItems);
+        const queueInfo = hasFullQueue ? extractQueue(debug) : (fullQueueRef.current ?? extractQueue(debug));
+        const queueLength = typeof debug?.queueLength === "number" ? debug.queueLength : queueInfo.items.length;
+        const queueCount = queueLength > 0 ? queueLength : queueInfo.items.length || queueInfo.rows.length;
         // Show the toggle as soon as the queue exists (index > 0) even if item extraction hasn't populated yet.
         const queueLabelCount = queueCount > 0 ? queueCount : queueInfo.index + 1;
 
@@ -232,12 +258,150 @@ function RiffPanelComponent() {
     const duration = connected ? state!.duration || 0 : 0;
     const shuffle = connected ? state!.shuffle : false;
     const loop = connected ? state!.loop : false;
+    const displayPlaying = optimistic?.patch.playing ?? playing;
+        const displayShuffle = optimistic?.patch.shuffle ?? shuffle;
+        const displayLoop = optimistic?.patch.loop ?? loop;
+        const riffPluginVersion = state?.pluginVersion;
+        const runtimeOutdated = !!state && riffPluginVersion !== VERSION;
     const position = dragPosition ?? (connected ? state!.position || 0 : 0);
     const loopRef = useRef(loop);
+    const seekRef = useRef<HTMLInputElement>(null);
+    const timeCurrentRef = useRef<HTMLSpanElement>(null);
+    const dragPositionRef = useRef(dragPosition);
+    dragPositionRef.current = dragPosition;
+    const progressAnchorRef = useRef({ position: 0, at: 0, playing: false, duration: 0, trackId: "" });
+    const seekTargetRef = useRef<number | null>(null);
+    const seekAtRef = useRef(0);
 
     useEffect(() => {
         loopRef.current = loop;
     }, [loop]);
+
+    useEffect(() => {
+        if (loopPendingRef.current && loopBeforeRef.current !== null && loop !== loopBeforeRef.current) {
+            loopPendingRef.current = false;
+            loopBeforeRef.current = null;
+            setLoopPending(false);
+            setLoopError(null);
+        }
+    }, [loop]);
+
+    useEffect(() => {
+            if (!optimistic || !state) return;
+            const matches = Object.entries(optimistic.patch).every(([key, value]) => {
+                if (key === "playing") return state.isPlaying === value;
+                if (key === "shuffle") return state.shuffle === value;
+                if (key === "loop") return state.loop === value;
+                return true;
+            });
+            if (matches) {
+                setOptimistic(null);
+                if (optimisticTimerRef.current != null) {
+                    window.clearTimeout(optimisticTimerRef.current);
+                    optimisticTimerRef.current = null;
+                }
+            }
+        }, [optimistic, state]);
+
+        useEffect(() => {
+            const debug = state?.debug;
+            if (!debug) return;
+            if (debug.queueFull === true) {
+                fullQueueRef.current = extractQueue(debug);
+            } else if (fullQueueRef.current) {
+                fullQueueRef.current = {
+                    ...fullQueueRef.current,
+                    index: typeof debug.queueIndex === "number" ? debug.queueIndex : fullQueueRef.current.index,
+                    queueSource: typeof debug.queueSource === "string" ? debug.queueSource : fullQueueRef.current.queueSource,
+                    currentContext: typeof debug.currentContext === "string" ? debug.currentContext : fullQueueRef.current.currentContext,
+                };
+            }
+        }, [state?.debug?.queueFull, state?.debug?.queueItems, state?.debug?.queueIndex, state?.debug?.queueSource, state?.debug?.currentContext]);
+
+        useEffect(() => {
+            if (!navPending) return;
+            setNavPending(false);
+            if (navTimerRef.current != null) {
+                window.clearTimeout(navTimerRef.current);
+                navTimerRef.current = null;
+            }
+        }, [track?.id]);
+
+    // Keep a smooth clock between state samples. Riff only reports the audio
+    // position when its poll runs, so the panel would otherwise jump in steps;
+    // interpolate from the last sample while playing and repaint on pause/seek.
+    useEffect(() => {
+        const anchor = progressAnchorRef.current;
+        const now = performance.now();
+
+        if (!track || duration <= 0) {
+            anchor.position = 0;
+            anchor.at = now;
+            anchor.playing = false;
+            anchor.duration = 0;
+            anchor.trackId = "";
+            paintProgress(0, 0, seekRef.current, timeCurrentRef.current);
+            return;
+        }
+
+        const trackId = track?.id || "";
+
+        if (seekTargetRef.current != null) {
+            if (state && state.updatedAt >= seekAtRef.current) {
+                seekTargetRef.current = null;
+                anchor.position = position;
+                anchor.at = now;
+                anchor.playing = playing;
+                anchor.duration = duration;
+                anchor.trackId = trackId;
+            } else {
+                anchor.position = seekTargetRef.current;
+                anchor.at = now;
+                anchor.playing = playing;
+                anchor.duration = duration;
+                anchor.trackId = trackId;
+                paintProgress(anchor.position, duration, seekRef.current, timeCurrentRef.current);
+                return;
+            }
+        }
+
+        const trackChanged = anchor.trackId !== trackId || Math.abs(anchor.duration - duration) > 0.5;
+        if (trackChanged) {
+            anchor.position = position;
+            anchor.at = now;
+            anchor.playing = playing;
+            anchor.duration = duration;
+            anchor.trackId = trackId;
+            paintProgress(position, duration, seekRef.current, timeCurrentRef.current);
+            return;
+        }
+
+        if (position < anchor.position - 1) anchor.position = position;
+        else anchor.position = Math.max(anchor.position, position);
+        anchor.at = now;
+        anchor.playing = playing;
+        anchor.duration = duration;
+        anchor.trackId = trackId;
+
+        if (!playing || dragPosition != null) {
+            paintProgress(anchor.position, anchor.duration, seekRef.current, timeCurrentRef.current);
+        }
+    }, [track?.id, duration, position, playing, dragPosition, state?.updatedAt]);
+
+    useEffect(() => {
+        if (!connected || !playing) return;
+        let frame = 0;
+        const tick = (now: number) => {
+            const anchor = progressAnchorRef.current;
+            if (dragPositionRef.current == null && anchor.duration > 0) {
+                const elapsed = Math.max(0, (now - anchor.at) / 1000);
+                paintProgress(anchor.position + elapsed, anchor.duration, seekRef.current, timeCurrentRef.current);
+            }
+            frame = requestAnimationFrame(tick);
+        };
+        frame = requestAnimationFrame(tick);
+        return () => cancelAnimationFrame(frame);
+    }, [connected, playing, track?.id, duration]);
 
     useEffect(() => {
         setCoverBroken(false);
@@ -261,6 +425,13 @@ function RiffPanelComponent() {
         window.addEventListener("keydown", onKeyDown);
         return () => window.removeEventListener("keydown", onKeyDown);
     }, [queueOpen]);
+
+    useEffect(() => () => {
+            if (queueTimerRef.current != null) window.clearTimeout(queueTimerRef.current);
+            if (loopTimerRef.current != null) window.clearTimeout(loopTimerRef.current);
+            if (optimisticTimerRef.current != null) window.clearTimeout(optimisticTimerRef.current);
+            if (navTimerRef.current != null) window.clearTimeout(navTimerRef.current);
+        }, []);
 
     // No auto-reorder: reordering the real queue while playing a track the user
     // just picked (e.g. a random queue track) desyncs Riff's playback context
@@ -312,18 +483,26 @@ function RiffPanelComponent() {
 
     const queuePlay = (index: number) => {
         if (queueBusy != null) return;
+        if (queueTimerRef.current != null) window.clearTimeout(queueTimerRef.current);
         setQueueBusy(index);
         setQueueMessage(null);
-        sendCommand("queuePlay", index);
-        window.setTimeout(() => setQueueBusy(null), 800);
+        sendCommand("queuePlay", index, state?.consumerId);
+        queueTimerRef.current = window.setTimeout(() => {
+            queueTimerRef.current = null;
+            setQueueBusy(null);
+        }, 400);
     };
 
     const queueReorder = (from: number, to: number) => {
         if (from === to || queueBusy != null) return;
+        if (queueTimerRef.current != null) window.clearTimeout(queueTimerRef.current);
         setQueueBusy(to);
         setQueueMessage(null);
-        sendCommand("queueReorder", `${from}:${to}`);
-        window.setTimeout(() => setQueueBusy(null), 800);
+        sendCommand("queueReorder", `${from}:${to}`, state?.consumerId);
+        queueTimerRef.current = window.setTimeout(() => {
+            queueTimerRef.current = null;
+            setQueueBusy(null);
+        }, 400);
     };
 
     const renderUpdateButton = () => {
@@ -352,8 +531,8 @@ function RiffPanelComponent() {
             className={`vc-riff-queue-toggle vc-riff-queue${queueOpen ? " active" : ""}`}
             type="button"
             aria-label={queueOpen ? "Hide queue" : `Queue (${queueLabelCount} tracks)`}
-                        aria-expanded={queueOpen}
-                        title={queueOpen ? "Hide queue" : `Queue (${queueLabelCount} tracks)`}
+            aria-expanded={queueOpen}
+            title={queueOpen ? "Hide queue" : `Queue (${queueLabelCount} tracks)`}
             onClick={() => {
                 setQueueOpen((open) => !open);
                 setQueueMessage(null);
@@ -392,7 +571,7 @@ function RiffPanelComponent() {
                 <div className="vc-riff-queue-head">
                     <div className="vc-riff-queue-heading">
                         <span className="vc-riff-queue-title">Queue</span>
-                        <span className="vc-riff-queue-count">{items.length}</span>
+                        <span className="vc-riff-queue-count">{queueLength > 0 ? queueLength : items.length}</span>
                     </div>
                     <button
                         className="vc-riff-queue-close"
@@ -471,20 +650,44 @@ function RiffPanelComponent() {
         );
     };
 
+    const setOptimisticPatch = (patch: { playing?: boolean; shuffle?: boolean; loop?: boolean }) => {
+        setOptimistic({ patch });
+        if (optimisticTimerRef.current != null) window.clearTimeout(optimisticTimerRef.current);
+        optimisticTimerRef.current = window.setTimeout(() => {
+            optimisticTimerRef.current = null;
+            setOptimistic(null);
+        }, 1500);
+    };
+
+    const startNavPending = () => {
+        if (navTimerRef.current != null) window.clearTimeout(navTimerRef.current);
+        setNavPending(true);
+        navTimerRef.current = window.setTimeout(() => {
+            navTimerRef.current = null;
+            setNavPending(false);
+        }, 1200);
+    };
+
     const toggleLoop = () => {
-        if (loopPending) return;
-        const before = loop;
+        if (loopPendingRef.current) return;
+        const before = displayLoop;
+        loopBeforeRef.current = before;
+        loopPendingRef.current = true;
         setLoopPending(true);
         setLoopError(null);
-        sendCommand("loop");
-        window.setTimeout(() => {
+        setOptimisticPatch({ loop: !before });
+        sendCommand("loop", undefined, state?.consumerId);
+        if (loopTimerRef.current != null) window.clearTimeout(loopTimerRef.current);
+        loopTimerRef.current = window.setTimeout(() => {
+            loopTimerRef.current = null;
+            if (!loopPendingRef.current) return;
+            loopPendingRef.current = false;
             setLoopPending(false);
-            if (loopRef.current === before) {
+            if (loopBeforeRef.current !== null && loop === loopBeforeRef.current) {
                 setLoopError("Loop did not change. Check that Riff is running and connected.");
-            } else {
-                setLoopError(null);
             }
-        }, 1800);
+            loopBeforeRef.current = null;
+        }, LOOP_PENDING_MS);
     };
 
     if (!connected) {
@@ -559,17 +762,29 @@ function RiffPanelComponent() {
                         }
                         const commitSeek = () => {
         if (dragPosition == null) return;
-        sendCommand("seek", dragPosition);
+        const target = dragPosition;
+        progressAnchorRef.current.position = target;
+        progressAnchorRef.current.at = performance.now();
+        progressAnchorRef.current.playing = playing;
+        progressAnchorRef.current.duration = duration;
+        progressAnchorRef.current.trackId = track?.id || "";
+        seekTargetRef.current = target;
+        seekAtRef.current = Date.now();
+        paintProgress(target, duration, seekRef.current, timeCurrentRef.current);
+        sendCommand("seek", target, state?.consumerId);
         setDragPosition(null);
     };
 
     const max = Math.max(1, Math.floor(duration));
-    const progressPct = duration > 0 ? Math.min(100, (position / duration) * 100) : 0;
-    const progressStyle = { "--vc-riff-progress": `${progressPct}%` } as CSSProperties;
 
     return (
         <div className="vc-riff-player" data-riff-build={BUILD_MARKER}>
-            <div className="vc-riff-main-row">
+                    {runtimeOutdated ? (
+                        <div className="vc-riff-update-note">
+                            Riff/panel version mismatch (Riff: {riffPluginVersion ?? "unknown"}, panel: {VERSION}). Close Riff then Discord, reopen, and reinstall if needed.
+                        </div>
+                    ) : null}
+                    <div className="vc-riff-main-row">
                             {queueCount > 0 || queueInfo.index > 0 ? renderQueueToggle() : null}
                             <div className="vc-riff-main">
                                 <div className="vc-riff-info">
@@ -604,34 +819,38 @@ function RiffPanelComponent() {
                     </div>
 
                     <input
+                        ref={seekRef}
                         className="vc-riff-seek"
                         type="range"
                         min={0}
                         max={max}
-                        step={1}
+                        step="any"
                         disabled={duration <= 0}
-                        value={Math.min(Math.floor(position), max)}
-                        style={progressStyle}
+                        defaultValue={Math.min(Math.floor(position), max)}
                         aria-label="Seek"
-                        onChange={event => setDragPosition(Number(event.currentTarget.value))}
+                        onChange={event => {
+                            const value = Number(event.currentTarget.value);
+                            setDragPosition(value);
+                            paintProgress(value, duration, event.currentTarget, timeCurrentRef.current);
+                        }}
                         onPointerUp={commitSeek}
                         onKeyUp={commitSeek}
                         onBlur={commitSeek}
                     />
 
                     <div className="vc-riff-times">
-                        <span>{formatTime(position)}</span>
+                        <span ref={timeCurrentRef} />
                         <span>{formatTime(duration)}</span>
                     </div>
 
                     <div className="vc-riff-controls">
                         <button
-                            className={`vc-riff-ctl${shuffle ? " active" : ""}`}
+                            className={`vc-riff-ctl${displayShuffle ? " active" : ""}`}
                             aria-label="Shuffle"
-                            aria-pressed={shuffle}
+                            aria-pressed={displayShuffle}
                             title="Shuffle"
-                            style={shuffle ? { color: shuffleColor, backgroundColor: withAlpha(shuffleColor, 0.22), boxShadow: "inset 0 0 0 1px currentColor" } : undefined}
-                            onClick={() => sendCommand("shuffle")}
+                            style={displayShuffle ? { color: shuffleColor, backgroundColor: withAlpha(shuffleColor, 0.22), boxShadow: "inset 0 0 0 1px currentColor" } : undefined}
+                            onClick={() => sendCommand("shuffle", undefined, state?.consumerId)}
                         >
                             <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                                 <path d="M10.59 9.17 5.41 4 4 5.41l5.17 5.17 1.42-1.41ZM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5Zm.33 9.41-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13Z" />
@@ -641,11 +860,15 @@ function RiffPanelComponent() {
                         {renderUpdateButton()}
 
                         <button
-                            className="vc-riff-ctl"
-                            aria-label="Previous"
-                            title="Previous"
-                            onClick={() => sendCommand("prev")}
-                        >
+                                                    className={`vc-riff-ctl${navPending ? " nav-pending" : ""}`}
+                                                    aria-label="Previous"
+                                                    title={navPending ? "Previous..." : "Previous"}
+                                                    aria-busy={navPending}
+                                                    onClick={() => {
+                                                        startNavPending();
+                                                        sendCommand("prev", undefined, state?.consumerId);
+                                                    }}
+                                                >
                             <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                                 <path d="M6 6h2v12H6Zm3.5 6 8.5 6V6Z" />
                             </svg>
@@ -653,11 +876,11 @@ function RiffPanelComponent() {
 
                         <button
                             className="vc-riff-ctl"
-                            aria-label={playing ? "Pause" : "Play"}
-                            title={playing ? "Pause" : "Play"}
-                            onClick={() => sendCommand("playpause")}
+                            aria-label={displayPlaying ? "Pause" : "Play"}
+                            title={displayPlaying ? "Pause" : "Play"}
+                            onClick={() => sendCommand("playpause", undefined, state?.consumerId)}
                         >
-                            {playing ? (
+                            {displayPlaying ? (
                                 <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                                     <path d="M6 5h4v14H6Zm8 0h4v14h-4Z" />
                                 </svg>
@@ -669,24 +892,28 @@ function RiffPanelComponent() {
                         </button>
 
                         <button
-                            className="vc-riff-ctl"
-                            aria-label="Next"
-                            title="Next"
-                            onClick={() => sendCommand("next")}
-                        >
+                                                    className={`vc-riff-ctl${navPending ? " nav-pending" : ""}`}
+                                                    aria-label="Next"
+                                                    title={navPending ? "Next..." : "Next"}
+                                                    aria-busy={navPending}
+                                                    onClick={() => {
+                                                        startNavPending();
+                                                        sendCommand("next", undefined, state?.consumerId);
+                                                    }}
+                                                >
                             <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                                 <path d="M6 18l8.5-6L6 6v12ZM16 6v12h2V6h-2Z" />
                             </svg>
                         </button>
 
                         <button
-                            className={`vc-riff-ctl${loop ? " active" : ""}${loopPending ? " pending" : ""}`}
+                            className={`vc-riff-ctl${displayLoop ? " active" : ""}${loopPending ? " pending" : ""}`}
                             type="button"
-                            aria-label={loop ? "Loop (on)" : "Loop"}
-                            aria-pressed={loop}
+                            aria-label={displayLoop ? "Loop (on)" : "Loop"}
+                            aria-pressed={displayLoop}
                             aria-busy={loopPending}
-                            title={loopPending ? "Loop: updating" : loop ? "Loop: on" : "Loop: off"}
-                            style={loop
+                            title={loopPending ? "Loop: updating" : displayLoop ? "Loop: on" : "Loop: off"}
+                            style={displayLoop
                                 ? { color: loopColor, backgroundColor: withAlpha(loopColor, 0.24), boxShadow: "inset 0 0 0 1px currentColor" }
                                 : undefined}
                             onClick={toggleLoop}

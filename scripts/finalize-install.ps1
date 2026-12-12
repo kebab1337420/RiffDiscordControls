@@ -42,6 +42,78 @@ if (-not (Test-Path -LiteralPath $settingsPath)) {
     $ok = $false
     $messages += "Vencord settings.json was not found."
 } else {
+    # A corrupted plugin setting can be hundreds of MB of mojibake. Converting
+    # that with ConvertFrom-Json/ConvertTo-Json can OOM and make the installer
+    # report a false failure. Collapse only oversized JSON string literals.
+    $settingsItem = Get-Item -LiteralPath $settingsPath
+    if ($settingsItem.Length -gt 5MB) {
+        $node = (Get-Command node -ErrorAction SilentlyContinue).Source
+        if (-not $node) {
+            $ok = $false
+            $messages += "Node was not found to repair the oversized Vencord settings file."
+        } else {
+            $repairScript = Join-Path $env:TEMP "riffcontrols-settings-repair-$PID.js"
+            $repairBody = @'
+const fs = require("fs");
+const readline = require("readline");
+const file = process.argv[2];
+const tmp = file + ".tmp";
+const input = fs.createReadStream(file);
+const output = fs.createWriteStream(tmp);
+const rl = readline.createInterface({ input, crlfDelay: Infinity });
+let lineNo = 0;
+let huge = 0;
+
+rl.on("line", (line) => {
+    lineNo++;
+    if (line.length > 1000000) {
+        huge++;
+        const colon = line.indexOf(":");
+        const comma = line.trimEnd().endsWith(",");
+        if (colon < 0 || !comma) {
+            output.destroy();
+            rl.close();
+            fs.unlink(tmp, () => {});
+            console.error("UNSUPPORTED_HUGE_LINE");
+            process.exit(2);
+        }
+        output.write(line.slice(0, colon + 1) + ' ""' + "," + "\n");
+    } else {
+        output.write(line + "\n");
+    }
+});
+
+rl.on("close", () => {
+    output.end(() => {
+        fs.renameSync(tmp, file);
+        console.log("REPAIRED lines", lineNo, "huge", huge);
+    });
+});
+
+rl.on("error", (error) => {
+    console.error(error);
+    process.exit(2);
+});
+
+output.on("error", (error) => {
+    console.error(error);
+    process.exit(2);
+});
+'@
+            Set-Content -LiteralPath $repairScript -Value $repairBody -Encoding UTF8
+            & $node $repairScript $settingsPath
+            $repairExit = $LASTEXITCODE
+            Remove-Item -LiteralPath $repairScript -Force -ErrorAction SilentlyContinue
+            if ($repairExit -eq 0) {
+                $messages += "Repaired an oversized value in Vencord settings."
+                Write-Host "Repaired an oversized value in $settingsPath"
+            } else {
+                $ok = $false
+                $messages += "Could not repair the oversized Vencord settings file; it was left unchanged."
+            }
+        }
+    }
+
     try {
         $json = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
         if (-not ($json.PSObject.Properties.Name -contains 'plugins')) {

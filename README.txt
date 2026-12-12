@@ -8,7 +8,7 @@ FEATURES
 - Loop: toggles Riff repeat. The button is highlighted when loop is active and stays in sync. The panel waits for the repeat state to change and shows an error if it does not; the Riff plugin tries the repeat button, then supported APIs, and detects loop via the button, ARIA state, Riff APIs, and storage keys.
 - Active Shuffle/Loop buttons use a violet (#8A2BE2 by default). In Vencord settings, open RiffControls and use the color picker (native color wheel plus presets) to choose the Shuffle/Loop active color.
 - Queue panel: click the three-bar button at the far left of the player to open the queue. Click a track to play it, drag tracks to reorder them, and close it with the × button. The panel reads the full queue from Riff (not just the current track).
-- 250 ms polling on both sides, with stale state invalidation after 5 s; the panel returns automatically when communication resumes.
+- 250 ms polling on both sides, with stale state invalidation after 10 s; the panel returns automatically when communication resumes.
 - The panel stays visible while playback is paused (the old 5-minute auto-hide was removed).
 - Auto-updater: checks GitHub releases on startup and every 30 minutes. If a newer version exists, a download icon appears; clicking it verifies the SHA256 checksum from SHA256SUMS.txt, runs the new installer silently, verifies the install result (version, Vencord build, Riff plugin), and restarts Discord automatically. Riff may need a restart to load the updated plugin.
 - The bridge listens on 127.0.0.1 only. The shared token is in the public source, so it is not a secret; it blocks casual web requests, not local malware. Do not expose the bridge or port 52731 on the network.
@@ -30,6 +30,9 @@ TROUBLESHOOTING
 - Update not detected: check connectivity and that releases exist. The GitHub API is limited to 60 requests per hour per IP without a token.
 - The panel stays visible while playback is paused.
 - The bridge listens on 127.0.0.1 only and uses a shared token. That token is public in the source and is not a secret; it is a light CSRF guard, not authentication against local malware. Do not expose the bridge or port 52731.
+- State and commands: the bridge rejects delayed/duplicate states from the same Riff client (monotonic seq) and lets a new client restart its sequence. Commands carry a consumer ID so two Riff instances cannot steal each other's queue entries.
+- The updater downloads/hashes while streaming, caps the download at 200 MB, times out hung installs after 10 minutes, checks the install result timestamp, and deletes the setup from %TEMP%.
+- Build: build.ps1 runs the loop and bridge routing tests; build-vencord.ps1 runs tsc --noEmit when TypeScript is available.
 
 SECURITY AND LIMITS
 - The updater verifies the installer SHA256 from SHA256SUMS.txt and the post-install result (version, Vencord build, Riff plugin). This detects corruption/truncated downloads and silent partial installs, but it is not Authenticode code signing; a compromised GitHub account could still replace both the installer and checksum.
@@ -40,8 +43,8 @@ BUILD
 - src/riffControls/: Vencord plugin (React + native main process, including the updater).
 - src/riff-discord-controls.js: Riff plugin (HTTP polling against the Vencord bridge).
 - scripts/build-vencord.ps1: builds Vencord with the plugin.
-- build.ps1: builds the NSIS installer (dist/RiffDiscordControls-Setup-x.y.z.exe).
-- Bump version.txt; build.ps1 verifies installer.nsi, index.tsx, the build marker, and the Riff @version, runs the loop tests, then builds the installer.
+- build.ps1: builds the NSIS installer (dist/RiffDiscordControls-Setup-x.y.z.exe) and refreshes SHA256SUMS.txt.
+- Bump version.txt; build.ps1 verifies installer.nsi, index.tsx, the build marker, and the Riff @version, runs the loop and bridge routing tests, then builds the installer. The Vencord build typechecks with tsc --noEmit when available.
 
 Build:
 

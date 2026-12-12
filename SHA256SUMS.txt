@@ -1,2 +1,7 @@
 876a04fd9cfc88d699d741f810bfaa1ea663eb29c80b8802a013bae8106879b1  RiffDiscordControls-Setup-1.2.4.exe
 fce1c9bdbdc1999c049893753248635946ff0a915fd3cb92f02c5a1a8dfcb857  RiffDiscordControls-Setup-1.2.11.exe
+819a23965991c2abc2ec2d3dc3c71562f041b91cc67ea1ac222d9a041b584e47  RiffDiscordControls-Setup-1.2.22.exe
+635d76d7db89a6b81fc711008754dfcd1657ca25ddf25b1b4fcdb0e8024d1ceb  RiffDiscordControls-Setup-1.2.23.exe
+5561e9556bb32701b5e19e6bcce144dea38ffb0086604f6f2b8dafa9f1e2717c  RiffDiscordControls-Setup-1.2.24.exe
+bc663dea9d1de4a3bab22e62fb79b384ab851ebe9266bdc84c13e2a05490f15d  RiffDiscordControls-Setup-1.2.25.exe
+1f166ea05d439931435834eeab02fc79444dcf365f9db969dcaeeb70c7a33b36  RiffDiscordControls-Setup-1.3.0.exe

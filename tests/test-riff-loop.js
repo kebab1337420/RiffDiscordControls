@@ -7,9 +7,10 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function createEnvironment(options) {
     const settings = options || {};
     const posted = [];
-    const clicks = [];
-    const queue = [];
-    let active = !!settings.active;
+        const clicks = [];
+        const commandRequests = [];
+        const queue = [];
+        let active = !!settings.active;
 
     const button = {
         classList: {
@@ -42,6 +43,12 @@ function createEnvironment(options) {
         }
     };
 
+    const playPauseButton = {
+        click() {
+            clicks.push("playpause");
+        }
+    };
+
     const windowStub = {
         addEventListener() {},
         toggleRepeat() {
@@ -54,7 +61,11 @@ function createEnvironment(options) {
         hidden: false,
         addEventListener() {},
         querySelectorAll: () => [],
-        getElementById: (id) => (id === "btn-repeat" && settings.useIdButton ? button : null),
+        getElementById: (id) => {
+            if (id === "btn-repeat" && settings.useIdButton) return button;
+            if (id === "btn-play-pause") return playPauseButton;
+            return null;
+        },
         querySelector: (selector) => {
             if (settings.useAriaButton && (selector.includes('aria-label*="repeat"') || selector.includes('aria-label*="loop"'))) return ariaButton;
             return null;
@@ -67,16 +78,23 @@ function createEnvironment(options) {
 
     global.fetch = (url, options) => {
         const u = String(url);
-        if (u.endsWith("/riff/status")) {
-            return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, service: "riff-controls", port: 52731 }) });
-        }
-        if (u.endsWith("/riff/state")) {
-            posted.push(JSON.parse(options.body));
-            return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true }) });
-        }
-        if (u.endsWith("/riff/commands")) {
-            return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, service: "riff-controls", commands: queue.splice(0, queue.length) }) });
-        }
+        const path = u.split("?")[0];
+                if (path.endsWith("/riff/status")) {
+                    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, service: "riff-controls", port: 52731 }) });
+                }
+                if (path.endsWith("/riff/state")) {
+                    posted.push(JSON.parse(options.body));
+                    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true }) });
+                }
+                if (path.endsWith("/riff/commands")) {
+                    const consumer = new URL(u).searchParams.get("consumer");
+                    const matching = queue.filter(command => !command.consumerId || command.consumerId === consumer);
+                    for (let i = queue.length - 1; i >= 0; i--) {
+                        if (matching.includes(queue[i])) queue.splice(i, 1);
+                    }
+                    commandRequests.push({ url: u, consumer, commands: matching.map(command => command.type) });
+                    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, service: "riff-controls", commands: matching }) });
+                }
         return Promise.resolve({ ok: false, json: () => Promise.resolve(null) });
     };
 
@@ -95,12 +113,13 @@ function createEnvironment(options) {
     const api = factory(Riff, windowStub, documentStub, localStorageStub, global.fetch);
 
     return {
-        api,
-        posted,
-        clicks,
-        queue,
-        get last() { return posted[posted.length - 1]; }
-    };
+            api,
+            posted,
+            clicks,
+            commandRequests,
+            queue,
+            get last() { return posted[posted.length - 1]; }
+        };
 }
 
 const assert = (condition, message) => {
@@ -128,7 +147,25 @@ const assert = (condition, message) => {
     }
 
     {
-        const env = createEnvironment({ useAriaButton: true, active: false });
+            const env = createEnvironment({ useIdButton: true, active: false });
+            await sleep(350);
+            assert(env.last && env.last.consumerId, "state includes consumerId");
+            assert(env.last && Number.isFinite(env.last.seq) && env.last.seq > 0, "state includes seq");
+            const firstSeq = env.last.seq;
+            assert(env.commandRequests.some(request => request.consumer === env.last.consumerId), "commands requested with consumer ID");
+            await sleep(350);
+            assert(env.last && env.last.seq > firstSeq, "seq increments");
+            env.queue.push({ type: "playpause", consumerId: "other-consumer" });
+            env.queue.push({ type: "loop", consumerId: env.last.consumerId });
+            await sleep(1300);
+            assert(env.clicks.includes("button"), "own consumer loop command delivered");
+            assert(!env.clicks.includes("playpause"), "foreign consumer command not delivered");
+            assert(env.last && env.last.loop === true, "own consumer loop state changed");
+            env.api.stop();
+        }
+
+        {
+            const env = createEnvironment({ useAriaButton: true, active: false });
         await sleep(350);
         assert(env.last && env.last.loop === false, "aria button: initial loop=false");
         env.queue.push({ type: "loop" });

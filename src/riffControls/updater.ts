@@ -5,6 +5,7 @@ import { createWriteStream, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { pipeline } from "stream/promises";
+import { Transform } from "stream";
 
 const REPO = "kebab1337420/RiffDiscordControls";
 const API_URL = `https://api.github.com/repos/${REPO}/releases/latest`;
@@ -20,6 +21,9 @@ export interface UpdateInfo {
 }
 
 const RESULT_PATH = join(process.env.LOCALAPPDATA || tmpdir(), "RiffDiscordControls", "install-result.json");
+const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
+const INSTALL_TIMEOUT_MS = 10 * 60 * 1000;
+const RESULT_GRACE_MS = 5000;
 
 interface InstallOptions {
     autoRestartDiscord?: boolean;
@@ -55,7 +59,7 @@ function scheduleDiscordRestart(delayMs = 2500): boolean {
     return true;
 }
 
-function readInstallResult(expectedVersion: string): { ok: boolean; message: string } {
+function readInstallResult(expectedVersion: string, sinceMs?: number): { ok: boolean; message: string } {
     try {
         const result = JSON.parse(readFileSync(RESULT_PATH, "utf8"));
         if (!result || result.ok !== true) {
@@ -69,6 +73,12 @@ function readInstallResult(expectedVersion: string): { ok: boolean; message: str
         }
         if (result.riffPlugin !== true) {
             return { ok: false, message: "Riff plugin was not verified" };
+        }
+        if (sinceMs != null) {
+            const timestamp = Date.parse(String(result.timestamp ?? ""));
+            if (!Number.isFinite(timestamp) || timestamp < sinceMs - RESULT_GRACE_MS) {
+                return { ok: false, message: "install result is stale" };
+            }
         }
         return { ok: true, message: "install verified" };
     } catch {
@@ -130,7 +140,7 @@ async function readText(url: string, headers: Record<string, string>): Promise<s
     return Buffer.concat(chunks).toString("utf8");
 }
 
-async function verifyChecksum(version: string, exePath: string): Promise<{ ok: boolean; message: string }> {
+async function fetchExpectedSha256(version: string): Promise<string | null> {
     try {
         const release = await readJson(`https://api.github.com/repos/${REPO}/releases/tags/v${version}`, {
             "User-Agent": USER_AGENT,
@@ -139,7 +149,7 @@ async function verifyChecksum(version: string, exePath: string): Promise<{ ok: b
         const checksumAsset = (Array.isArray(release.assets) ? release.assets : [])
             .find((item: any) => item?.name === "SHA256SUMS.txt");
         if (!checksumAsset || typeof checksumAsset.browser_download_url !== "string") {
-            return { ok: false, message: "SHA256SUMS.txt is missing from the release" };
+            return null;
         }
 
         const text = await readText(checksumAsset.browser_download_url, { "User-Agent": USER_AGENT });
@@ -149,13 +159,9 @@ async function verifyChecksum(version: string, exePath: string): Promise<{ ok: b
             return parts.length >= 2 && parts[parts.length - 1].replace(/^\*/, "") === fileName;
         });
         const expected = line?.trim().split(/\s+/)[0]?.toLowerCase();
-        const actual = createHash("sha256").update(readFileSync(exePath)).digest("hex");
-
-        if (!expected) return { ok: false, message: "SHA256SUMS.txt does not contain the installer" };
-        if (expected !== actual) return { ok: false, message: "SHA256 checksum mismatch" };
-        return { ok: true, message: "checksum verified" };
-    } catch (error) {
-        return { ok: false, message: `checksum verification failed: ${error instanceof Error ? error.message : String(error)}` };
+        return expected && /^[0-9a-f]{64}$/.test(expected) ? expected : null;
+    } catch {
+        return null;
     }
 }
 
@@ -230,11 +236,30 @@ export async function installUpdate(
 
     try {
         const response = await request(downloadUrl, { "User-Agent": USER_AGENT });
-        await pipeline(response, createWriteStream(target));
 
-        const checksum = await verifyChecksum(latestVersion, target);
-        if (!checksum.ok) {
-            return { ok: false, message: `Update aborted: ${checksum.message}.` };
+        // Hash while streaming instead of writing an unverified file first:
+        // a huge/malicious asset cannot fill the disk before the checksum runs.
+        const hash = createHash("sha256");
+        let size = 0;
+        const limiter = new Transform({
+            transform(chunk: Buffer, _encoding: string, callback: (error?: Error | null, data?: Buffer) => void) {
+                size += chunk.length;
+                if (size > MAX_DOWNLOAD_BYTES) {
+                    callback(new Error("Download exceeds size limit"));
+                    return;
+                }
+                hash.update(chunk);
+                callback(null, chunk);
+            }
+        });
+        await pipeline(response, limiter, createWriteStream(target));
+
+        const expected = await fetchExpectedSha256(latestVersion);
+        if (!expected) {
+            return { ok: false, message: "Update aborted: SHA256SUMS.txt is missing or does not contain the installer." };
+        }
+        if (expected !== hash.digest("hex")) {
+            return { ok: false, message: "Update aborted: SHA256 checksum mismatch." };
         }
 
         try {
@@ -243,14 +268,29 @@ export async function installUpdate(
             // Ignore a missing old result.
         }
 
+        const startedAt = Date.now();
         const child = spawn(target, ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]);
         const code = await new Promise<number | null>((resolve) => {
-            child.on("close", (exitCode) => resolve(exitCode));
-            child.on("error", () => resolve(-1));
+            const timer = setTimeout(() => {
+                try {
+                    child.kill();
+                } catch {
+                    // The child may already be gone.
+                }
+                resolve(-2);
+            }, INSTALL_TIMEOUT_MS);
+            child.on("close", (exitCode) => {
+                clearTimeout(timer);
+                resolve(exitCode);
+            });
+            child.on("error", () => {
+                clearTimeout(timer);
+                resolve(-1);
+            });
         });
 
         if (code === 0) {
-            const verification = readInstallResult(latestVersion);
+            const verification = readInstallResult(latestVersion, startedAt);
             if (!verification.ok) {
                 return { ok: false, message: `Installer exited 0 but ${verification.message}.` };
             }
@@ -264,8 +304,18 @@ export async function installUpdate(
             return { ok: true, message: `Update ${latestVersion} installed and verified. Restart Discord and Riff to apply it.` };
         }
 
+        if (code === -2) {
+            return { ok: false, message: `Installer timed out after ${INSTALL_TIMEOUT_MS / 60000} minutes.` };
+        }
         return { ok: false, message: `Installer exited with code ${code ?? "unknown"}.` };
     } catch (error) {
         return { ok: false, message: `Update failed: ${error instanceof Error ? error.message : String(error)}` };
+    } finally {
+        // The installer has been consumed; do not leave a full setup.exe in %TEMP%.
+        try {
+            rmSync(target, { force: true });
+        } catch {
+            // Best effort.
+        }
     }
 }

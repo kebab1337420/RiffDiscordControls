@@ -19,8 +19,8 @@ export function getState() {
     return getBridgeState();
 }
 
-export function sendCommand(_: Electron.IpcMainInvokeEvent, command: RiffCommand) {
-    return pushCommand(command);
+export function sendCommand(_: Electron.IpcMainInvokeEvent, command: RiffCommand, consumerId?: string) {
+    return pushCommand(command, consumerId);
 }
 
 export async function checkUpdateVersion(_: Electron.IpcMainInvokeEvent, currentVersion: string) {

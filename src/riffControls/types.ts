@@ -20,8 +20,13 @@ export interface RiffState {
     duration: number;
     volume: number;
     shuffle: boolean;
-    loop: boolean;
-    debug?: Record<string, unknown>;
+        loop: boolean;
+        pluginVersion?: string;
+        debug?: Record<string, unknown>;
+    /** Monotonic state version from the Riff client; older states are ignored by the bridge. */
+    seq?: number;
+    /** Stable identity of the Riff client instance; commands are routed to it. */
+    consumerId?: string;
     updatedAt: number;
 }
 

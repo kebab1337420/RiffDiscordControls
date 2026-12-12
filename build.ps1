@@ -43,6 +43,9 @@ Assert-Version 'installer.nsi' ('riff-controls-build-' + $version)
 Assert-Version 'src\riffControls\index.tsx' ('const VERSION = "' + $version + '"')
 Assert-Version 'src\riffControls\index.tsx' ('riff-controls-build-' + $version)
 Assert-Version 'src\riff-discord-controls.js' ('* @version ' + $version)
+Assert-Version 'src\riffControls\bridge.ts' ('consumerId')
+Assert-Version 'src\riffControls\bridge.ts' ('currentSeq')
+Assert-Version 'src\riffControls\updater.ts' ('MAX_DOWNLOAD_BYTES')
 
 $testRunner = Join-Path $root 'tests\run-tests.ps1'
 if (Test-Path -LiteralPath $testRunner) {
@@ -50,6 +53,24 @@ if (Test-Path -LiteralPath $testRunner) {
     if ($LASTEXITCODE -ne 0) {
         throw "Tests failed"
     }
+}
+
+$vencordDir = Join-Path $env:APPDATA 'Vencord'
+$tsc = Join-Path $vencordDir 'node_modules\typescript\bin\tsc'
+if (Test-Path -LiteralPath $tsc) {
+    $pluginTarget = Join-Path $vencordDir 'src\userplugins\riffControls'
+    Copy-Item -Path (Join-Path $vencordPlugin '*') -Destination $pluginTarget -Recurse -Force
+    Push-Location $vencordDir
+    try {
+        & node $tsc --noEmit -p tsconfig.json
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Typecheck failed.'
+        }
+    } finally {
+        Pop-Location
+    }
+} else {
+    Write-Warning 'Vencord source or typescript not found; skipping typecheck.'
 }
 
 if (Test-Path -LiteralPath $payload) {
@@ -76,5 +97,17 @@ $exe = Join-Path $dist "RiffDiscordControls-Setup-$version.exe"
 if (-not (Test-Path -LiteralPath $exe)) {
     throw "Installer not generated: $exe"
 }
+
+$sumPath = Join-Path $root 'SHA256SUMS.txt'
+$hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower()
+$name = Split-Path $exe -Leaf
+$line = "$hash  $name"
+$lines = @()
+if (Test-Path -LiteralPath $sumPath) {
+    $lines = @(Get-Content -LiteralPath $sumPath | Where-Object { $_ -and $_.Trim() -ne '' -and $_ -notlike "*  $name" })
+}
+$lines += $line
+Set-Content -LiteralPath $sumPath -Value $lines -Encoding ASCII
+Write-Host "SHA256: $hash"
 
 Get-Item -LiteralPath $exe | Select-Object FullName, Length, LastWriteTime

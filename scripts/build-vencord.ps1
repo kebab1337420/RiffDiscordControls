@@ -1,6 +1,8 @@
 param(
     [Parameter(Mandatory = $true)]
-    [string]$VencordDir
+    [string]$VencordDir,
+
+    [switch]$Typecheck
 )
 
 $ErrorActionPreference = 'Stop'
@@ -72,6 +74,16 @@ try {
             } elseif (-not (Test-Path (Join-Path $VencordDir 'dist\renderer.js'))) {
                 Write-Log 'Build finished but dist\renderer.js is missing.'
                 $code = 5
+            } elseif ($Typecheck) {
+                $tsc = Join-Path $VencordDir 'node_modules\typescript\bin\tsc'
+                if (Test-Path -LiteralPath $tsc) {
+                    Write-Log 'Typechecking...'
+                    $exit = Invoke-Native $nodeExe @($tsc, '--noEmit', '-p', 'tsconfig.json') $VencordDir
+                    if ($exit -ne 0) {
+                        Write-Log 'Typecheck failed.'
+                        $code = 6
+                    }
+                }
             }
         }
     }

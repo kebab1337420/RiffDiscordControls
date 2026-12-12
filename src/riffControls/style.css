@@ -29,18 +29,18 @@
     padding: 0;
     border: 0;
     border-radius: var(--radius-sm);
-    background: var(--background-mod-strong);
+    background: transparent;
     color: var(--interactive-icon-active);
     cursor: pointer;
 }
 
 .vc-riff-queue-toggle:hover {
-    background: var(--background-modifier-hover);
+    background: transparent;
     color: var(--text-strong);
 }
 
 .vc-riff-queue-toggle.active {
-    background: var(--background-modifier-selected);
+    background: transparent;
     color: var(--interactive-text-active);
 }
 
@@ -183,6 +183,11 @@
 
 .vc-riff-ctl.pending {
     opacity: 0.85;
+    cursor: progress;
+}
+
+.vc-riff-ctl.nav-pending {
+    opacity: 0.55;
     cursor: progress;
 }
 

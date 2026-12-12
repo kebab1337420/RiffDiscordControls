@@ -1,16 +1,42 @@
 /**
  * @name Discord Controls
  * @author kebab1337420
- * @version 1.2.19
+ * @version 1.3.0
  * @description Lets the Vencord RiffControls plugin read Riff's playback state and control it from Discord.
  */
 const SERVICE = "riff-controls";
 const START_PORT = 52731;
 const PORT_ATTEMPTS = 10;
-const POLL_MS = 250;
+const POLL_MS = 50;
+// Re-send the full queue periodically even when nothing changed. The Discord
+// bridge lives inside Discord, so restarting Discord wipes its state while this
+// Riff plugin keeps running; without a periodic full push the panel would stay
+// empty until the queue changes.
+const FULL_DEBUG_MS = 10000;
+// Do not serialize an unbounded radio queue at 20 Hz: cap the list sent to the
+// bridge, keeping a window around the current track. queueLength still reports
+// the real size, and each item carries its Riff queueIndex for reordering.
+const MAX_QUEUE_ITEMS = 1000;
+const SIGNATURE_MS = 1000;
+const MAX_ACK_BATCH = 50;
+const PLUGIN_VERSION = "1.3.0";
 const TOKEN = "riff-controls-5f3c9a7e2d8b41a69c0e4f7d2b8a1c3e";
+const CONSUMER_ID = (() => {
+    try {
+        if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+    } catch (error) {
+        // Fall through to the timestamp/random fallback.
+    }
+    return `riff-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+})();
+let stateSeq = 0;
+// Command ids the bridge may drop. They are sent with each state push and only
+// cleared once a push succeeds, so a crashed/failed push leaves them queued for
+// redelivery instead of losing the command.
+const unackedCommandIds = [];
 
 let port = null;
+const livePorts = new Set();
 let stopped = false;
 let busy = false;
 let lastGoodSnapshot = null;
@@ -37,12 +63,27 @@ async function discover() {
         const data = await requestJson(`http://127.0.0.1:${candidate}/riff/status`, { method: "GET" }, 350);
         if (data && data.ok && data.service === SERVICE) {
             port = candidate;
+            livePorts.add(candidate);
             console.log("[riff-discord-controls] discovered bridge on 127.0.0.1:" + candidate);
             return true;
         }
     }
     port = null;
+    livePorts.clear();
     return false;
+}
+
+// Riff exposes the authoritative current track on window.state.currentTrack and
+// the queue position on window.state.queueIndex (state.index does not exist).
+function readCurrentTrack(riffState) {
+    if (!riffState) return null;
+    const current = riffState.currentTrack;
+    if (current && typeof current === "object" && (current.id || current.title || current.url)) return current;
+    const index = typeof riffState.queueIndex === "number" ? riffState.queueIndex : -1;
+    if (Array.isArray(riffState.queue) && index >= 0 && index < riffState.queue.length) {
+        return riffState.queue[index] || null;
+    }
+    return null;
 }
 
 function readTrack() {
@@ -58,7 +99,7 @@ function readTrack() {
         // (or the audio element) so the bridge/plugin never reports "no track"
         // and flips to disconnected on every track change.
         const state = (typeof window !== "undefined") ? window.state : null;
-        const queued = state && Array.isArray(state.queue) && typeof state.index === "number" && state.index >= 0 && state.index < state.queue.length ? state.queue[state.index] : null;
+        const queued = readCurrentTrack(state);
         const audio = typeof Riff.audio === "function" ? Riff.audio() : null;
         const src = audio && audio.currentSrc ? audio.currentSrc : null;
         if (queued || src) {
@@ -118,6 +159,10 @@ function snapshot() {
         volume,
         shuffle,
         loop,
+        pluginVersion: PLUGIN_VERSION,
+        seq: ++stateSeq,
+        consumerId: CONSUMER_ID,
+        acks: unackedCommandIds.slice(-MAX_ACK_BATCH),
         debug: readDebug()
     };
 }
@@ -255,8 +300,39 @@ function readQueueSnapshot() {
     for (const queueIndex of order) add(queueIndex);
     for (let i = 0; i < queue.length; i++) add(i);
 
-    let index = items.findIndex((item) => item.queueIndex === riffState.queueIndex);
-    if (index < 0) index = -1; // current not in the real queue
+    // queueIndex alone is not always trustworthy (e.g. a search/radio context
+    // can leave it pointing at a different playlist entry). Prefer it only when
+    // the entry it points to is really the current track, then fall back to an
+    // identity match. If the current track is not in the queue, report -1 so the
+    // panel does not highlight an unrelated row.
+    const current = readCurrentTrack(riffState);
+    let index = -1;
+    const queueIndex = riffState.queueIndex;
+    if (Number.isInteger(queueIndex) && queueIndex >= 0 && queueIndex < queue.length) {
+        const at = normalizeQueueItem(queue[queueIndex], queueIndex);
+        if (at && (!current || sameTrack(at, current))) {
+            index = items.findIndex((item) => item.queueIndex === queueIndex);
+        }
+    }
+    if (index < 0 && current) {
+        index = items.findIndex((item) => sameTrack(item, current));
+    }
+
+    // Huge radio queues stay cheap: send at most MAX_QUEUE_ITEMS entries but
+    // keep the current track inside the window so the panel can highlight it.
+    if (items.length > MAX_QUEUE_ITEMS) {
+        const half = Math.floor(MAX_QUEUE_ITEMS / 2);
+        const start = index >= 0
+            ? Math.max(0, Math.min(index - half, items.length - MAX_QUEUE_ITEMS))
+            : 0;
+        return {
+            items: items.slice(start, start + MAX_QUEUE_ITEMS),
+            index: index >= 0 ? index - start : -1,
+            shuffle: shuffleOn,
+            queueLength: queue.length,
+            source: "queue"
+        };
+    }
 
     return { items, index, shuffle: shuffleOn, queueLength: queue.length, source: "queue" };
 }
@@ -297,7 +373,14 @@ function patchPlaybackPersistence() {
     }
 }
 
-function readDebug() {
+let lastDebug = null;
+let lastDebugKey = "";
+let lastFullDebugAt = 0;
+let lastSignatureAt = 0;
+let lastSignature = "";
+let lastCheapKey = "";
+
+function buildDebug() {
     let snapshot = null;
     try {
         snapshot = readQueueSnapshot();
@@ -311,11 +394,11 @@ function readDebug() {
     // real queue to match it: doing that desyncs Riff's playback context and
     // drops the bridge connection.
     const riffState = (typeof window !== "undefined") ? window.state : null;
-    const currentTrack = riffState && Array.isArray(riffState.queue) && typeof riffState.index === "number" && riffState.index >= 0 && riffState.index < riffState.queue.length ? riffState.queue[riffState.index] : null;
+    const currentTrack = readCurrentTrack(riffState);
 
     return {
         queueItems,
-        queueIndex: snapshot ? snapshot.index : 0,
+        queueIndex: snapshot ? snapshot.index : -1,
         queueRows: [],
         queueShuffled: snapshot ? snapshot.shuffle : false,
         queueLength: snapshot ? snapshot.queueLength : 0,
@@ -324,22 +407,76 @@ function readDebug() {
         currentId: currentTrack && currentTrack.id ? String(currentTrack.id) : null,
         currentTitle: currentTrack && typeof currentTrack.title === "string" ? currentTrack.title : null,
         currentArtist: currentTrack && typeof currentTrack.artist === "string" ? currentTrack.artist : null,
-        hasPlayTrack: typeof window !== "undefined" && typeof window.playTrack === "function"
+        hasPlayTrack: typeof window !== "undefined" && typeof window.playTrack === "function",
+        queueFull: true
     };
 }
 
-    async function pushState() {
-    if (!port) return;
+function readDebug() {
+    const riffState = (typeof window !== "undefined") ? window.state : null;
+    const queue = riffState && Array.isArray(riffState.queue) ? riffState.queue : null;
+    const now = Date.now();
+    const fullDue = !lastDebug || now - lastFullDebugAt >= FULL_DEBUG_MS;
+
+    // Cheap key checked every tick; the expensive per-track signature is only
+    // rebuilt when the cheap key changed or once per second, so a 10k-track
+    // radio queue no longer gets fully stringified 20 times a second.
+    const current = readCurrentTrack(riffState);
+    const cheapKey = [
+        riffState?.queueIndex ?? "",
+        !!riffState?.isShuffle,
+        riffState?.currentTrackContext ?? "",
+        queue ? queue.length : 0,
+        current?.id ?? ""
+    ].join("|");
+    if (fullDue || cheapKey !== lastCheapKey || now - lastSignatureAt >= SIGNATURE_MS) {
+        lastSignature = queue
+            ? queue.map((track) => {
+                if (!track || typeof track !== "object") return String(track ?? "");
+                return `${track.id ?? ""}:${track.title ?? ""}:${track.artist ?? ""}`;
+            }).join("|")
+            : "";
+        lastCheapKey = cheapKey;
+        lastSignatureAt = now;
+    }
+    const key = `${cheapKey}|${lastSignature}`;
+
+    // The queue changes rarely; send the full item list only when it does.
+    // Between changes, send a slim debug so the 50 ms playback poll stays cheap.
+    if (!fullDue && key === lastDebugKey) {
+        return {
+            ...lastDebug,
+            queueItems: [],
+            queueRows: [],
+            queueFull: false
+        };
+    }
+
+    const full = buildDebug();
+    lastDebug = full;
+    lastDebugKey = key;
+    lastFullDebugAt = now;
+    return full;
+}
+
+async function pushState() {
+    if (!port) return false;
+    const body = snapshot();
     const data = await requestJson(
         `http://127.0.0.1:${port}/riff/state`,
         {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(snapshot())
+            body: JSON.stringify(body)
         },
         700
     );
-    if (!data) port = null;
+    if (!data) {
+        port = null;
+        return false;
+    }
+    pruneAckedCommands(body.acks);
+    return true;
 }
 
 function click(id) {
@@ -347,10 +484,20 @@ function click(id) {
     if (element) element.click();
 }
 
-const LOOP_SETTLE_MS = 600;
+const LOOP_MAX_WAIT_MS = 600;
+const LOOP_POLL_MS = 80;
 
 function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function waitForLoopChange(before) {
+    const started = Date.now();
+    while (Date.now() - started < LOOP_MAX_WAIT_MS) {
+        await delay(LOOP_POLL_MS);
+        if (readLoopState() !== before) return true;
+    }
+    return readLoopState() !== before;
 }
 
 function readLoopApi() {
@@ -683,28 +830,27 @@ async function applyCommand(command) {
                 break;
             case "loop": {
                 const before = readLoopState();
-                const clicked = clickRepeatButton();
-                await delay(LOOP_SETTLE_MS);
-                let after = readLoopState();
+                clickRepeatButton();
 
-                if (after === before) {
-                    const apis = [
-                        () => { if (typeof window.toggleRepeat === "function") window.toggleRepeat(); },
-                        () => { if (typeof Riff !== "undefined" && typeof Riff.toggleRepeat === "function") Riff.toggleRepeat(); },
-                        () => { if (typeof Riff !== "undefined" && typeof Riff.toggleLoop === "function") Riff.toggleLoop(); },
-                        () => { if (typeof Riff !== "undefined" && typeof Riff.toggleRepeatMode === "function") Riff.toggleRepeatMode(); }
-                    ];
+                if (await waitForLoopChange(before)) break;
 
-                    for (const api of apis) {
-                        try {
-                            api();
-                        } catch (error) {
-                            // Try the next API.
-                        }
-                        await delay(250);
-                        after = readLoopState();
-                        if (after !== before) break;
+                const apis = [
+                    () => { if (typeof window.toggleRepeat === "function") window.toggleRepeat(); },
+                    () => { if (typeof Riff !== "undefined" && typeof Riff.toggleRepeat === "function") Riff.toggleRepeat(); },
+                    () => { if (typeof Riff !== "undefined" && typeof Riff.toggleLoop === "function") Riff.toggleLoop(); },
+                    () => { if (typeof Riff !== "undefined" && typeof Riff.toggleRepeatMode === "function") Riff.toggleRepeatMode(); }
+                ];
+
+                let after = before;
+                for (const api of apis) {
+                    try {
+                        api();
+                    } catch (error) {
+                        // Try the next API.
                     }
+                    await delay(250);
+                    after = readLoopState();
+                    if (after !== before) break;
                 }
 
                 if (after === before) {
@@ -725,22 +871,37 @@ function commandKey(command) {
     return null;
 }
 
+function pruneAckedCommands(ids) {
+    if (!Array.isArray(ids) || !ids.length) return;
+    const acked = new Set(ids);
+    for (let i = unackedCommandIds.length - 1; i >= 0; i--) {
+        if (acked.has(unackedCommandIds[i])) unackedCommandIds.splice(i, 1);
+    }
+}
+
 async function pullCommands() {
     if (stopped) return;
 
-    // Pull from every bridge, not just the one this client last talked to.
-    // If the panel's bridge moved ports (or a stale bridge is still listening),
-    // the command still reaches Riff. The bridge assigns an id so the same
-    // command can't be executed twice when it exists on more than one port.
-    const ports = new Set();
-    if (port) ports.add(port);
-    for (let i = 0; i < PORT_ATTEMPTS; i++) ports.add(START_PORT + i);
+    // Query only bridges that have answered before. Polling all ten ports every
+        // tick made Chromium log ERR_CONNECTION_REFUSED for the dead ones (and
+        // slowed the tick). If the live bridge disappears, drop it and re-discover;
+        // that is one scan instead of nine errors every tick.
+        const ports = new Set(livePorts);
+        if (port) ports.add(port);
+        if (!ports.size) {
+            if (!await discover()) return;
+            ports.add(port);
+        }
 
-    const batches = await Promise.all(Array.from(ports).map(async candidate => {
-        const data = await requestJson(`http://127.0.0.1:${candidate}/riff/commands`, { method: "GET" }, 500);
-        if (!data || data.service !== SERVICE || !Array.isArray(data.commands)) return [];
-        return data.commands;
-    }));
+        const batches = await Promise.all(Array.from(ports).map(async candidate => {
+            const data = await requestJson(`http://127.0.0.1:${candidate}/riff/commands?consumer=${encodeURIComponent(CONSUMER_ID)}&acks=1`, { method: "GET" }, 500);
+            if (!data || data.service !== SERVICE || !Array.isArray(data.commands)) {
+                livePorts.delete(candidate);
+                return [];
+            }
+            livePorts.add(candidate);
+            return data.commands;
+        }));
 
     const commands = [];
     for (const batch of batches) {
@@ -763,15 +924,29 @@ async function pullCommands() {
     }
 
     if (commands.length) {
-        for (const command of commands) await applyCommand(command);
+        for (const command of commands) {
+            await applyCommand(command);
+            // Ack only after the command ran; the bridge keeps it queued until
+            // a state push succeeds, so a failed push retries instead of losing it.
+            if (typeof command.id === "string" && command.id) unackedCommandIds.push(command.id);
+        }
+        if (unackedCommandIds.length > 200) {
+            unackedCommandIds.splice(0, unackedCommandIds.length - 100);
+        }
         await pushState();
     }
 }
 
 async function pushStateAll(body) {
+    const ports = new Set(livePorts);
+    if (port) ports.add(port);
+    if (!ports.size) {
+        if (!await discover()) return false;
+        ports.add(port);
+    }
+
     let anyOk = false;
-    for (let i = 0; i < PORT_ATTEMPTS; i++) {
-        const candidate = START_PORT + i;
+    for (const candidate of Array.from(ports)) {
         const data = await requestJson(
             `http://127.0.0.1:${candidate}/riff/state`,
             {
@@ -781,7 +956,34 @@ async function pushStateAll(body) {
             },
             700
         );
-        if (data) anyOk = true;
+        if (data) {
+            anyOk = true;
+            livePorts.add(candidate);
+        } else {
+            livePorts.delete(candidate);
+        }
+    }
+
+    if (!anyOk) {
+        // The bridge moved or restarted. Re-discover once instead of hammering
+        // the old dead ports on every tick.
+        livePorts.clear();
+        port = null;
+        if (await discover()) {
+            const data = await requestJson(
+                `http://127.0.0.1:${port}/riff/state`,
+                {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify(body)
+                },
+                700
+            );
+            if (data) {
+                anyOk = true;
+                livePorts.add(port);
+            }
+        }
     }
     return anyOk;
 }
@@ -800,21 +1002,18 @@ async function pushOnce() {
     // different bridge than the one the Discord panel reads (stale/second bridge),
     // the panel still gets fresh state. Tracks the last good body for resilience.
     const ok = await pushStateAll(body);
-    if (ok) {
-        lastGoodSnapshot = body;
-        lastPushOkAt = Date.now();
-        if (!port) {
-            for (let i = 0; i < PORT_ATTEMPTS; i++) {
-                const candidate = START_PORT + i;
-                const data = await requestJson(`http://127.0.0.1:${candidate}/riff/status`, { method: "GET" }, 350);
-                if (data && data.ok && data.service === SERVICE) { port = candidate; break; }
+        if (ok) {
+            pruneAckedCommands(body.acks);
+            lastGoodSnapshot = body;
+            lastPushOkAt = Date.now();
+            if (!port && livePorts.size) {
+                port = Array.from(livePorts)[0];
             }
+            return true;
         }
-        return true;
-    }
-    port = null;
-    console.warn("[riff-discord-controls] push failed, re-discovering bridge");
-    return false;
+        port = null;
+        console.warn("[riff-discord-controls] push failed, re-discovering bridge");
+        return false;
 }
 
 function heartbeat() {
@@ -828,12 +1027,12 @@ async function tick() {
     busy = true;
     try {
         if (!port && !(await discover())) return;
-        await pushOnce();
-        try {
-            await pullCommands();
-        } catch (error) {
-            console.warn("[riff-discord-controls] pullCommands error", error);
-        }
+                try {
+                    await pullCommands();
+                } catch (error) {
+                    console.warn("[riff-discord-controls] pullCommands error", error);
+                }
+                await pushOnce();
     } catch (error) {
         // Never let a single tick kill the loop: the watchdog below keeps the
         // bridge fed and the next tick retries.
