@@ -1,7 +1,7 @@
 /**
  * @name Discord Controls
  * @author kebab1337420
- * @version 1.3.0
+ * @version 1.3.1
  * @description Lets the Vencord RiffControls plugin read Riff's playback state and control it from Discord.
  */
 const SERVICE = "riff-controls";
@@ -19,7 +19,7 @@ const FULL_DEBUG_MS = 10000;
 const MAX_QUEUE_ITEMS = 1000;
 const SIGNATURE_MS = 1000;
 const MAX_ACK_BATCH = 50;
-const PLUGIN_VERSION = "1.3.0";
+const PLUGIN_VERSION = "1.3.1";
 const TOKEN = "riff-controls-5f3c9a7e2d8b41a69c0e4f7d2b8a1c3e";
 const CONSUMER_ID = (() => {
     try {
@@ -42,6 +42,91 @@ let busy = false;
 let lastGoodSnapshot = null;
 let lastPushOkAt = 0;
 let watchdogBusy = false;
+
+// Update-resilience layer. Riff's renderer internals are not a public API, so
+// every dependency is resolved through candidates. A missing piece degrades to a
+// single visible warning instead of a silent break, and controls fall back to
+// alternate selectors or Riff.* functions when the UI is renamed.
+const missingReported = Object.create(null);
+
+function warnMissing(key, detail) {
+    if (missingReported[key]) return;
+    missingReported[key] = true;
+    const suffix = detail ? " (" + detail + ")" : "";
+    try { console.warn("[riff-discord-controls] missing after Riff update: " + key + suffix); } catch (error) {}
+    try {
+        if (typeof Riff !== "undefined" && Riff && typeof Riff.toast === "function") {
+            Riff.toast("Riff Controls: " + key + " not found; some controls may be disabled");
+        }
+    } catch (error) {}
+}
+
+function riffApi(name) {
+    try {
+        if (typeof Riff !== "undefined" && Riff && typeof Riff[name] === "function") return Riff[name].bind(Riff);
+    } catch (error) {}
+    return null;
+}
+
+function riffIsPlaying() {
+    try {
+        if (typeof Riff !== "undefined" && typeof Riff.isPlaying === "function") return !!Riff.isPlaying();
+    } catch (error) {}
+    return false;
+}
+
+function readRiffState() {
+    try {
+        if (typeof window !== "undefined" && window.state && typeof window.state === "object") return window.state;
+    } catch (error) {}
+    const getState = riffApi("getState") || riffApi("state");
+    if (getState) {
+        try {
+            const value = getState();
+            if (value && typeof value === "object") return value;
+        } catch (error) {}
+    }
+    return null;
+}
+
+const BUTTON_SELECTORS = {
+    "btn-play-pause": ['#btn-play-pause', '[data-testid="play-pause"]', '[data-testid="playPause"]', 'button[aria-label*="play" i]', 'button[aria-label*="pause" i]'],
+    "btn-next": ['#btn-next', '[data-testid="next"]', 'button[aria-label*="next" i]'],
+    "btn-prev": ['#btn-prev', '[data-testid="previous"]', '[data-testid="prev"]', 'button[aria-label*="previous" i]', 'button[aria-label*="prev" i]'],
+    "btn-shuffle": ['#btn-shuffle', '[data-testid="shuffle"]', 'button[aria-label*="shuffle" i]'],
+    "btn-repeat": ['#btn-repeat', '[data-testid="repeat"]', 'button[aria-label*="repeat" i]', '[role="button"][aria-label*="repeat" i]', 'button[aria-label*="loop" i]', '[role="button"][aria-label*="loop" i]']
+};
+
+function findButton(id) {
+    try {
+        const byId = document.getElementById(id);
+        if (byId) return byId;
+    } catch (error) {}
+    const selectors = BUTTON_SELECTORS[id] || [];
+    for (const selector of selectors) {
+        try {
+            const element = document.querySelector(selector);
+            if (element) return element;
+        } catch (error) {}
+    }
+    return null;
+}
+
+function readCapabilities() {
+    const state = readRiffState();
+    return {
+        state: !!state,
+        getTrack: !!riffApi("getTrack"),
+        audio: !!riffApi("audio"),
+        isPlaying: !!riffApi("isPlaying"),
+        playTrack: !!(typeof window !== "undefined" && typeof window.playTrack === "function") || !!riffApi("playTrack"),
+        playButton: !!findButton("btn-play-pause"),
+        nextButton: !!findButton("btn-next"),
+        prevButton: !!findButton("btn-prev"),
+        shuffleButton: !!findButton("btn-shuffle"),
+        repeatButton: !!findButton("btn-repeat")
+    };
+}
 
 function requestJson(url, options, timeoutMs) {
     const controller = new AbortController();
@@ -98,7 +183,7 @@ function readTrack() {
         // return an empty object. Recover the current track from the live queue
         // (or the audio element) so the bridge/plugin never reports "no track"
         // and flips to disconnected on every track change.
-        const state = (typeof window !== "undefined") ? window.state : null;
+        const state = readRiffState();
         const queued = readCurrentTrack(state);
         const audio = typeof Riff.audio === "function" ? Riff.audio() : null;
         const src = audio && audio.currentSrc ? audio.currentSrc : null;
@@ -271,7 +356,7 @@ function readFullSearchTracks(riffState) {
 }
 
 function readQueueSnapshot() {
-    const riffState = (typeof window !== "undefined") ? window.state : null;
+    const riffState = readRiffState();
     if (!riffState) return null;
 
     // The "queue" is always the real queue. When the current track comes from
@@ -393,7 +478,7 @@ function buildDebug() {
     // came from a search (not the real queue) the plugin must not reorder the
     // real queue to match it: doing that desyncs Riff's playback context and
     // drops the bridge connection.
-    const riffState = (typeof window !== "undefined") ? window.state : null;
+    const riffState = readRiffState();
     const currentTrack = readCurrentTrack(riffState);
 
     return {
@@ -407,13 +492,14 @@ function buildDebug() {
         currentId: currentTrack && currentTrack.id ? String(currentTrack.id) : null,
         currentTitle: currentTrack && typeof currentTrack.title === "string" ? currentTrack.title : null,
         currentArtist: currentTrack && typeof currentTrack.artist === "string" ? currentTrack.artist : null,
-        hasPlayTrack: typeof window !== "undefined" && typeof window.playTrack === "function",
+        hasPlayTrack: !!(typeof window !== "undefined" && typeof window.playTrack === "function") || !!riffApi("playTrack"),
+        capabilities: readCapabilities(),
         queueFull: true
     };
 }
 
 function readDebug() {
-    const riffState = (typeof window !== "undefined") ? window.state : null;
+    const riffState = readRiffState();
     const queue = riffState && Array.isArray(riffState.queue) ? riffState.queue : null;
     const now = Date.now();
     const fullDue = !lastDebug || now - lastFullDebugAt >= FULL_DEBUG_MS;
@@ -480,8 +566,14 @@ async function pushState() {
 }
 
 function click(id) {
-    const element = document.getElementById(id);
-    if (element) element.click();
+    const element = findButton(id);
+    if (!element) return false;
+    try {
+        element.click();
+        return true;
+    } catch (error) {
+        return false;
+    }
 }
 
 const LOOP_MAX_WAIT_MS = 600;
@@ -554,12 +646,7 @@ function readLoopStorage() {
 }
 
 function repeatButton() {
-    return document.getElementById("btn-repeat")
-        || document.querySelector('[data-testid="repeat"]')
-        || document.querySelector('button[aria-label*="repeat" i]')
-        || document.querySelector('[role="button"][aria-label*="repeat" i]')
-        || document.querySelector('button[aria-label*="loop" i]')
-        || document.querySelector('[role="button"][aria-label*="loop" i]');
+    return findButton("btn-repeat");
 }
 
 function readLoopState() {
@@ -601,10 +688,13 @@ function clickRepeatButton() {
 }
 
 function playQueueIndex(index) {
-    const state = (typeof window !== "undefined") ? window.state : null;
+    const state = readRiffState();
     if (!state || !Array.isArray(state.queue)) return false;
     if (!Number.isInteger(index) || index < 0 || index >= state.queue.length) return false;
-    if (typeof window.playTrack !== "function") return false;
+    const playTrack = (typeof window !== "undefined" && typeof window.playTrack === "function")
+        ? window.playTrack.bind(window)
+        : riffApi("playTrack");
+    if (!playTrack) { warnMissing("playTrack"); return false; }
 
     const track = state.queue[index];
     if (!track) return false;
@@ -620,7 +710,7 @@ function playQueueIndex(index) {
     const previousIndex = state.queueIndex;
     state.queueIndex = index;
     try {
-        window.playTrack(track, state.queue, index, context);
+        playTrack(track, state.queue, index, context);
     } catch (error) {
         state.queueIndex = previousIndex;
         return false;
@@ -632,10 +722,13 @@ function playQueueIndex(index) {
 // row handlers replace the playback queue with the whole result list, so do the
 // same and keep the context at "search".
 function playSearchIndex(index) {
-    const state = (typeof window !== "undefined") ? window.state : null;
+    const state = readRiffState();
     if (!state) return false;
     if (!Number.isInteger(index) || index < 0) return false;
-    if (typeof window.playTrack !== "function") return false;
+    const playTrack = (typeof window !== "undefined" && typeof window.playTrack === "function")
+        ? window.playTrack.bind(window)
+        : riffApi("playTrack");
+    if (!playTrack) { warnMissing("playTrack"); return false; }
 
     const quickTracks = readQuickSearchTracks();
     const tracks = quickTracks || readFullSearchTracks(state);
@@ -660,7 +753,7 @@ function playSearchIndex(index) {
         } else {
             state.queue = [...list];
         }
-        window.playTrack(list[index], list, index, "search");
+        playTrack(list[index], list, index, "search");
     } catch (error) {
         state.currentTrackContext = previousContext;
         if (!quickTracks) state.queue = previousQueue;
@@ -672,7 +765,7 @@ function playSearchIndex(index) {
 // Mirrors Riff's own queue reorder (audio.js, enableTrackSort callback) so the
 // playlist, current index and shuffle plan stay consistent.
 function reorderPlaylist(from, to) {
-    const state = (typeof window !== "undefined") ? window.state : null;
+    const state = readRiffState();
     if (!state || !Array.isArray(state.queue)) return false;
 
     const length = state.queue.length;
@@ -734,7 +827,7 @@ function reorderPlaylist(from, to) {
 }
 
 function reorderShufflePlan(from, to) {
-    const state = (typeof window !== "undefined") ? window.state : null;
+    const state = readRiffState();
     if (!state || !state.isShuffle || !Array.isArray(state._shuffleOrder)) return false;
 
     const order = state._shuffleOrder;
@@ -784,7 +877,7 @@ async function applyCommand(command) {
                 const [from, to] = String(command.value || "").split(":").map(Number);
                 if (!Number.isInteger(from) || !Number.isInteger(to) || from === to) break;
                 try {
-                    const qstate = (typeof window !== "undefined") ? window.state : null;
+                    const qstate = readRiffState();
                     const qlen = qstate && Array.isArray(qstate.queue) ? qstate.queue.length : 0;
                     if (qlen < 2 || from < 0 || to < 0 || from >= qlen || to >= qlen) break;
                     if (!reorderShufflePlan(from, to)) reorderPlaylist(from, to);
@@ -793,41 +886,90 @@ async function applyCommand(command) {
                 }
                 break;
             }
-            case "playpause":
-                click("btn-play-pause");
+            case "playpause": {
+                if (click("btn-play-pause")) break;
+                const toggle = riffApi("togglePlay") || riffApi("toggle") || riffApi("playPause");
+                if (toggle) { try { toggle(); } catch (error) {} }
+                else warnMissing("play/pause control");
                 break;
+            }
             case "play":
-                if (!Riff.isPlaying()) click("btn-play-pause");
+                if (!riffIsPlaying() && !click("btn-play-pause")) {
+                    const play = riffApi("play") || riffApi("resume");
+                    if (play) { try { play(); } catch (error) {} }
+                    else warnMissing("play control");
+                }
                 break;
             case "pause":
-                if (Riff.isPlaying()) click("btn-play-pause");
+                if (riffIsPlaying() && !click("btn-play-pause")) {
+                    const pause = riffApi("pause");
+                    if (pause) { try { pause(); } catch (error) {} }
+                    else warnMissing("pause control");
+                }
                 break;
             case "next":
-                click("btn-next");
+                if (!click("btn-next")) {
+                    const next = riffApi("next") || riffApi("playNext");
+                    if (next) { try { next(); } catch (error) {} }
+                    else warnMissing("next control");
+                }
                 break;
             case "prev":
-                click("btn-prev");
+                if (!click("btn-prev")) {
+                    const prev = riffApi("prev") || riffApi("previous") || riffApi("playPrevious");
+                    if (prev) { try { prev(); } catch (error) {} }
+                    else warnMissing("previous control");
+                }
                 break;
             case "seek": {
-                const audio = Riff.audio();
-                if (audio && Number.isFinite(Number(command.value))) {
-                    const max = Number.isFinite(audio.duration) ? audio.duration : Number(command.value);
-                    audio.currentTime = Math.max(0, Math.min(Number(command.value), max));
+                const value = Number(command.value);
+                if (!Number.isFinite(value)) break;
+                let audio = null;
+                try {
+                    audio = typeof Riff !== "undefined" && typeof Riff.audio === "function" ? Riff.audio() : null;
+                } catch (error) {
+                    audio = null;
+                }
+                if (audio) {
+                    const max = Number.isFinite(audio.duration) ? audio.duration : value;
+                    audio.currentTime = Math.max(0, Math.min(value, max));
+                } else {
+                    const seek = riffApi("seek");
+                    if (seek) { try { seek(value); } catch (error) {} }
+                    else warnMissing("seek control");
                 }
                 break;
             }
             case "volume": {
-                const slider = document.getElementById("volume-slider");
-                if (slider && Number.isFinite(Number(command.value))) {
-                    const percent = Math.max(0, Math.min(1, Number(command.value))) * 100;
+                const value = Number(command.value);
+                if (!Number.isFinite(value)) break;
+                const slider = document.getElementById("volume-slider")
+                    || document.querySelector('[data-testid="volume"]')
+                    || document.querySelector('input[type="range"][aria-label*="volume" i]');
+                if (slider) {
+                    const percent = Math.max(0, Math.min(1, value)) * 100;
                     slider.value = String(Math.round(percent));
                     slider.dispatchEvent(new Event("input", { bubbles: true }));
+                } else {
+                    const setVolume = riffApi("setVolume");
+                    if (setVolume) { try { setVolume(Math.max(0, Math.min(1, value))); } catch (error) {} }
+                    else warnMissing("volume control");
                 }
                 break;
             }
-            case "shuffle":
-                click("btn-shuffle");
+            case "shuffle": {
+                if (click("btn-shuffle")) break;
+                const toggle = riffApi("toggleShuffle");
+                if (toggle) {
+                    try { toggle(); } catch (error) {}
+                } else {
+                    try {
+                        if (typeof Riff !== "undefined" && Riff.shuffle && typeof Riff.shuffle.toggle === "function") Riff.shuffle.toggle();
+                        else warnMissing("shuffle control");
+                    } catch (error) {}
+                }
                 break;
+            }
             case "loop": {
                 const before = readLoopState();
                 clickRepeatButton();

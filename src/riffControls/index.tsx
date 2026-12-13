@@ -16,8 +16,8 @@ const Native = VencordNative.pluginHelpers.RiffControls as PluginNative<typeof i
 
 const STATE_POLL_MS = 50;
 const STALE_AFTER_MS = 10000;
-const VERSION = "1.3.0";
-const BUILD_MARKER = "riff-controls-build-1.3.0";
+const VERSION = "1.3.1";
+const BUILD_MARKER = "riff-controls-build-1.3.1";
 const UPDATE_CHECK_MS = 30 * 60 * 1000;
 const LOOP_PENDING_MS = 1800;
 
